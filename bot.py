@@ -536,8 +536,24 @@ async def coinflip(ctx, bet: str, side: str = "heads"):
 
 
 # ── Slots  →  asc slot <bet> ──
-SLOT_SYMBOLS = ["🍆", "💖", "🍒", "💰", "7️⃣"]
+# (symbol, multiplier, chance %)  → total return = 90%
 SLOT_PAYOUTS = [("🍆", 1, 20.0), ("💖", 2, 20.0), ("🍒", 3, 5.0), ("💰", 4, 2.5), ("7️⃣", 10, 0.5)]
+SLOT_SYMBOLS = [sym for sym, _, _ in SLOT_PAYOUTS]
+assert abs(sum(m * c for _, m, c in SLOT_PAYOUTS) / 100 - 0.90) < 1e-9
+
+# Optional still symbols: upload emojis with these names in the Developer Portal → Emojis.
+# If one is missing, the bot falls back to the normal Discord emoji.
+SLOT_EMOJI_NAMES = {
+    "🍆": "slot_eggplant",
+    "💖": "slot_heart",
+    "🍒": "slot_cherry",
+    "💰": "slot_money",
+    "7️⃣": "slot_seven",
+}
+
+
+def sym_emoji(sym: str) -> str:
+    return APP_EMOJIS.get(SLOT_EMOJI_NAMES.get(sym, ""), sym)
 
 
 def roll_slots():
@@ -581,8 +597,8 @@ async def slots(ctx, bet: str):
 
     def cell(i: int, stopped: int) -> str:
         if i < stopped:
-            return reels[i]
-        return spin or random.choice(SLOT_SYMBOLS)  # animated emoji, or flickering symbols as fallback
+            return sym_emoji(reels[i])
+        return spin or sym_emoji(random.choice(SLOT_SYMBOLS))  # animated emoji, or flickering symbols as fallback
 
     msg = await ctx.send(slot_text(name, amount, [cell(i, 0) for i in range(3)]))
     if spin:
@@ -600,7 +616,7 @@ async def slots(ctx, bet: str):
         result = pick(REFUND_LINES, payout)
     else:
         result = pick(LOSE_LINES, amount)
-    await safe_edit(msg, content=slot_text(name, amount, reels, result))
+    await safe_edit(msg, content=slot_text(name, amount, [sym_emoji(r) for r in reels], result))
 
 
 # ── Blackjack  →  asc bj <bet> ──
