@@ -6,7 +6,7 @@ import random
 import asyncio
 import threading
 import datetime
-from typing import Optional, Literal
+from typing import Optional
 
 import discord
 from discord.ext import commands, tasks
@@ -17,19 +17,21 @@ load_dotenv()
 
 # ───────────────────────── CONFIG ─────────────────────────
 TOKEN = os.getenv("TOKEN") or os.getenv("DISCORD_TOKEN")
-OWNER_ID = int(os.getenv("OWNER_ID", "0"))              # your Discord user ID
-BACKUP_GUILD_ID = int(os.getenv("BACKUP_GUILD_ID", "0"))  # optional: server for backups
+OWNER_ID = int(os.getenv("OWNER_ID", "0"))
+BACKUP_GUILD_ID = int(os.getenv("BACKUP_GUILD_ID", "0"))
 BACKUP_CHANNEL_NAME = "botyedek2"
 DATA_FILE = "data.json"
 
 COIN = "🪙"
 START_BALANCE = 500
-DAILY_BASE = 200        # base daily reward
-DAILY_PER_LEVEL = 25    # extra daily coins per level
-DAILY_MAX = 3000        # hard daily limit
+DAILY_BASE = 200
+DAILY_PER_LEVEL = 25
+DAILY_MAX = 3000
 MAX_BET = 500_000
-XP_COOLDOWN = 60        # seconds between XP gains
+XP_COOLDOWN = 60
 BRAND_COLOR = 0x5865F2
+GREEN, RED, YELLOW, GOLD = 0x57F287, 0xED4245, 0xFEE75C, 0xF1C40F
+FOOTER = "Eternal Bot"
 
 # ───────────────────────── KEEP-ALIVE (Render) ─────────────────────────
 app = Flask(__name__)
@@ -115,7 +117,7 @@ def parse_amount(text, balance: int) -> Optional[int]:
         mult, t = 1_000_000, t[:-1]
     try:
         return int(float(t) * mult)
-    except (ValueError, OverflowError):  # also blocks "inf" / "nan"
+    except (ValueError, OverflowError):
         return None
 
 
@@ -124,24 +126,55 @@ def progress_bar(current: int, total: int, size: int = 12) -> str:
     return "▰" * filled + "▱" * (size - filled)
 
 
+def wealth_rank(uid) -> int:
+    ranked = sorted(store.data["users"].items(), key=lambda kv: kv[1].get("balance", 0), reverse=True)
+    for i, (k, _) in enumerate(ranked, 1):
+        if k == str(uid):
+            return i
+    return len(ranked) + 1
+
+
+# ───────────────────────── MODERN EMBED HELPERS ─────────────────────────
+def embed(title=None, desc=None, color=BRAND_COLOR) -> discord.Embed:
+    return discord.Embed(title=title, description=desc, color=color)
+
+
+def card(member, title: str, desc: str = "", color: int = BRAND_COLOR, footer: str = "Economy",
+         thumb: bool = True) -> discord.Embed:
+    """Consistent modern card: avatar author line, big description, footer + timestamp."""
+    e = discord.Embed(description=desc, color=color, timestamp=discord.utils.utcnow())
+    e.set_author(name=title, icon_url=member.display_avatar.url)
+    if thumb:
+        e.set_thumbnail(url=member.display_avatar.url)
+    e.set_footer(text=f"{FOOTER} • {footer}")
+    return e
+
+
+def notice(text: str, color: int = RED, title: Optional[str] = None) -> discord.Embed:
+    e = discord.Embed(title=title, description=text, color=color)
+    e.set_footer(text=FOOTER)
+    return e
+
+
+async def fail(ctx, text: str):
+    return await ctx.send(embed=notice(text, RED))
+
+
 def level_up_embed(member: discord.Member, old_level: int, u: dict, reward: int) -> discord.Embed:
     need = xp_needed(u["level"])
-    e = discord.Embed(color=0xF1C40F, timestamp=discord.utils.utcnow())
-    e.set_author(name=f"{member.display_name} leveled up!", icon_url=member.display_avatar.url)
+    e = card(member, f"{member.display_name} leveled up!", color=GOLD, footer="Levels")
     e.description = (
-        f"### ✨ Level {old_level}  ➜  Level {u['level']}\n"
-        f"{member.mention}, you're on fire! Keep chatting to climb higher."
+        f"## ✨ Level {old_level}  ➜  **Level {u['level']}**\n"
+        f"{member.mention}, keep chatting to climb higher!"
     )
     e.add_field(name="🎁 Reward", value=f"{COIN} **+{fmt(reward)}**")
-    e.add_field(name="🏅 New level", value=f"**{u['level']}**")
+    e.add_field(name="💰 Balance", value=f"{COIN} **{fmt(u['balance'])}**")
     e.add_field(name="🎯 Next reward", value=f"{COIN} {fmt(level_reward(u['level'] + 1))}")
     e.add_field(
         name="📊 Progress to next level",
         value=f"{progress_bar(u['xp'], need)}  `{fmt(u['xp'])} / {fmt(need)} XP`",
         inline=False,
     )
-    e.set_thumbnail(url=member.display_avatar.url)
-    e.set_footer(text="Eternal Bot • Levels")
     return e
 
 
@@ -187,8 +220,23 @@ def is_owner_check():
     return commands.check(pred)
 
 
-def embed(title=None, desc=None, color=BRAND_COLOR) -> discord.Embed:
-    return discord.Embed(title=title, description=desc, color=color)
+# ───────────────────────── ANIMATED EMOJIS ─────────────────────────
+# Upload animated GIFs in the Developer Portal → your app → "Emojis" tab,
+# name them  slot_spin  and  coin_spin . The bot finds them automatically.
+APP_EMOJIS: dict = {}
+
+
+async def load_app_emojis():
+    try:
+        for em in await bot.fetch_application_emojis():
+            APP_EMOJIS[em.name] = str(em)
+        print("Application emojis:", ", ".join(APP_EMOJIS) or "none")
+    except Exception as e:
+        print("Could not load application emojis:", e)
+
+
+def animated(name: str, env: str) -> Optional[str]:
+    return os.getenv(env) or APP_EMOJIS.get(name)
 
 
 # ───────────────────────── BACKUP SYSTEM ─────────────────────────
@@ -238,7 +286,7 @@ async def restore_backup():
                     print("Backup restore failed:", e)
                 break
     store.loaded = True
-    store.dirty = True  # push an initial backup
+    store.dirty = True
 
 
 async def push_backup():
@@ -280,6 +328,7 @@ async def setup_hook():
 @bot.event
 async def on_ready():
     print(f"Logged in as {bot.user} ({bot.user.id})")
+    await load_app_emojis()
     if not store.loaded:
         await restore_backup()
     if not backup_loop.is_running():
@@ -321,8 +370,17 @@ async def xp_listener(message: discord.Message):
 async def money(ctx, member: Optional[discord.Member] = None):
     member = member or ctx.author
     u = store.user(member.id)
-    e = embed(f"{COIN} Balance", f"{member.mention} has {COIN} **{fmt(u['balance'])}**")
-    e.set_thumbnail(url=member.display_avatar.url)
+    need = xp_needed(u["level"])
+    e = card(member, f"{member.display_name}'s Wallet", color=BRAND_COLOR, footer="Wallet")
+    e.description = f"## {COIN} {fmt(u['balance'])}"
+    e.add_field(name="🏆 Rank", value=f"**#{wealth_rank(member.id)}**")
+    e.add_field(name="🏅 Level", value=f"**{u['level']}**")
+    e.add_field(name="🔥 Streak", value=f"**{u['streak']}** day(s)")
+    e.add_field(
+        name="📊 XP",
+        value=f"{progress_bar(u['xp'], need)}  `{fmt(u['xp'])} / {fmt(need)}`",
+        inline=False,
+    )
     await ctx.send(embed=e)
 
 
@@ -332,36 +390,44 @@ async def daily(ctx):
     now = time.time()
     if now - u["last_daily"] < 86400:
         ready = int(u["last_daily"] + 86400)
-        return await ctx.send(embed=embed("⏳ Daily already claimed", f"Come back <t:{ready}:R>.", 0xED4245))
+        e = card(ctx.author, "Daily already claimed", color=RED, footer="Daily")
+        e.description = f"⏳ Come back <t:{ready}:R>\n🔔 Ready at <t:{ready}:t>"
+        return await ctx.send(embed=e)
     u["streak"] = u["streak"] + 1 if now - u["last_daily"] < 172800 else 1
     amount = min(DAILY_MAX, DAILY_BASE + u["level"] * DAILY_PER_LEVEL + min(u["streak"], 7) * 20)
     u["balance"] += amount
     u["last_daily"] = now
     store.touch()
-    e = embed(
-        "🎁 Daily Reward",
-        f"You received {COIN} **{fmt(amount)}**!\n🔥 Streak: **{u['streak']}** day(s)\n"
-        f"💰 Balance: {COIN} **{fmt(u['balance'])}**",
-        0x57F287,
-    )
+    s = min(u["streak"], 7)
+    e = card(ctx.author, "Daily Reward", color=GREEN, footer="Daily")
+    e.description = f"## 🎁 {COIN} +{fmt(amount)}\n{ctx.author.mention}, here's your daily reward!"
+    e.add_field(name="💰 Balance", value=f"{COIN} **{fmt(u['balance'])}**")
+    e.add_field(name="🔥 Streak", value=f"**{u['streak']}** day(s)")
+    e.add_field(name="⏭️ Next daily", value=f"<t:{int(now + 86400)}:R>")
+    e.add_field(name="📅 Weekly streak bonus", value=f"{progress_bar(s, 7, 7)}  `{s}/7`", inline=False)
     await ctx.send(embed=e)
 
 
 @bot.hybrid_command(name="give", aliases=["pay", "send"], description="Send coins to another user")
 async def give(ctx, member: discord.Member, amount: str):
     if member.bot or member.id == ctx.author.id:
-        return await ctx.send("❌ You can't send coins to yourself or to bots.")
+        return await fail(ctx, "❌ You can't send coins to yourself or to bots.")
     sender = store.user(ctx.author.id)
     value = parse_amount(amount, sender["balance"])
     if value is None or value <= 0:
-        return await ctx.send("❌ Enter a valid amount.")
+        return await fail(ctx, "❌ Enter a valid amount.")
     if value > sender["balance"]:
-        return await ctx.send(f"❌ You only have {COIN} **{fmt(sender['balance'])}**.")
+        return await fail(ctx, f"❌ You only have {COIN} **{fmt(sender['balance'])}**.")
     receiver = store.user(member.id)
     sender["balance"] -= value
     receiver["balance"] += value
     store.touch()
-    await ctx.send(embed=embed("💸 Transfer complete", f"{ctx.author.mention} sent {COIN} **{fmt(value)}** to {member.mention}.", 0x57F287))
+    e = card(ctx.author, "Transfer complete", color=GREEN, footer="Transfer", thumb=False)
+    e.set_thumbnail(url=member.display_avatar.url)
+    e.description = f"## 💸 {COIN} {fmt(value)}\n{ctx.author.mention} ➜ {member.mention}"
+    e.add_field(name=f"{ctx.author.display_name}", value=f"{COIN} {fmt(sender['balance'])}")
+    e.add_field(name=f"{member.display_name}", value=f"{COIN} {fmt(receiver['balance'])}")
+    await ctx.send(embed=e)
 
 
 @bot.hybrid_command(name="level", aliases=["rank", "lvl"], description="Show your level and XP")
@@ -369,13 +435,12 @@ async def level(ctx, member: Optional[discord.Member] = None):
     member = member or ctx.author
     u = store.user(member.id)
     need = xp_needed(u["level"])
-    bar = f"{progress_bar(u['xp'], need)}  `{fmt(u['xp'])} / {fmt(need)} XP`"
-    e = embed(f"📈 {member.display_name}'s Level")
-    e.add_field(name="Level", value=str(u["level"]))
-    e.add_field(name="XP", value=f"{u['xp']}/{need}")
-    e.add_field(name="Next level reward", value=f"{COIN} {fmt(level_reward(u['level'] + 1))}")
-    e.add_field(name="Progress", value=bar, inline=False)
-    e.set_thumbnail(url=member.display_avatar.url)
+    e = card(member, f"{member.display_name}'s Level", color=BRAND_COLOR, footer="Levels")
+    e.description = f"## 🏅 Level {u['level']}"
+    e.add_field(name="✨ XP", value=f"**{fmt(u['xp'])}** / {fmt(need)}")
+    e.add_field(name="🎯 Next reward", value=f"{COIN} {fmt(level_reward(u['level'] + 1))}")
+    e.add_field(name="🏆 Rank", value=f"**#{wealth_rank(member.id)}**")
+    e.add_field(name="📊 Progress", value=f"{progress_bar(u['xp'], need)}  `{int(u['xp'] / need * 100)}%`", inline=False)
     await ctx.send(embed=e)
 
 
@@ -386,50 +451,92 @@ async def leaderboard(ctx):
     lines = []
     for i, (uid, d) in enumerate(top):
         prefix = medals[i] if i < 3 else f"`{i + 1}.`"
-        lines.append(f"{prefix} <@{uid}> — {COIN} **{fmt(d.get('balance', 0))}**")
-    await ctx.send(embed=embed("🏆 Leaderboard", "\n".join(lines) or "Nobody here yet."))
+        lines.append(f"{prefix} <@{uid}> • Lv **{d.get('level', 0)}** — {COIN} **{fmt(d.get('balance', 0))}**")
+    e = card(ctx.author, "Richest Users", "\n".join(lines) or "Nobody here yet.", color=GOLD, footer="Leaderboard", thumb=False)
+    if ctx.guild and ctx.guild.icon:
+        e.set_thumbnail(url=ctx.guild.icon.url)
+    await ctx.send(embed=e)
 
 
-# ───────────────────────── GAMES (OwO style) ─────────────────────────
+# ───────────────────────── GAMES (OwO style, animated) ─────────────────────────
 def safe_name(member) -> str:
     return discord.utils.escape_markdown(member.display_name)
 
 
-# ── Coinflip ──
-COIN_SPIN = os.getenv("COIN_SPIN_EMOJI", "🪙")   # optional: put an animated custom emoji here
+WIN_LINES = [
+    "and you won {amt}!! 🎉",
+    "and luck is on your side! +{amt} ✨",
+    "and it's a win! You pocket {amt} 💸",
+    "and you nailed it! {amt} is yours 🔥",
+    "and the coins rain down: {amt} 🤑",
+]
+LOSE_LINES = [
+    "and you lost {amt}... 💀",
+    "and it's gone. Bye bye {amt} 👋",
+    "and luck wasn't with you this time... -{amt} 😔",
+    "and the house takes {amt} 🏦",
+    "and that's a miss. -{amt} 🥀",
+]
+REFUND_LINES = [
+    "and you got your {amt} back 😮‍💨",
+    "and broke even, {amt} returned 🤝",
+    "and nothing lost, nothing gained ({amt}) 😅",
+]
+
+
+def pick(lines, amount: int) -> str:
+    return random.choice(lines).format(amt=f"{COIN} **{fmt(amount)}**")
+
+
+async def safe_edit(msg, **kw):
+    try:
+        await msg.edit(**kw)
+    except discord.HTTPException:
+        pass
+
+
+# ── Coinflip  →  asc cf <bet> [h/t] ──
 SIDES = {"h": "heads", "heads": "heads", "yazı": "heads", "t": "tails", "tails": "tails", "tura": "tails"}
+COIN_FRAMES = ["🪙", "🌑", "🪙", "🌕"]  # fallback "spin" if no animated emoji is uploaded
 
 
-@bot.hybrid_command(name="coinflip", aliases=["cf"], description="Flip a coin and double your bet")
+@bot.hybrid_command(name="cf", aliases=["coinflip"], description="Flip a coin and double your bet")
 async def coinflip(ctx, bet: str, side: str = "heads"):
     side = SIDES.get(side.lower())
     if not side:
-        return await ctx.send("❌ Pick `heads` or `tails` (`h` / `t`).")
+        return await fail(ctx, "❌ Pick `heads` or `tails` (`h` / `t`).")
     amount, err = check_bet(ctx.author.id, bet)
     if err:
-        return await ctx.send(err)
+        return await fail(ctx, err)
     u = store.user(ctx.author.id)
     u["balance"] -= amount
     store.touch()
 
     head = f"**{safe_name(ctx.author)}** spent {COIN} **{fmt(amount)}** and chose **{side}**\nThe coin spins... "
-    msg = await ctx.send(head + COIN_SPIN)
-    await asyncio.sleep(2)
-
+    spin = animated("coin_spin", "COIN_SPIN_EMOJI")
     result = random.choice(["heads", "tails"])
+
+    if spin:
+        msg = await ctx.send(head + spin)
+        await asyncio.sleep(2.5)
+    else:
+        msg = await ctx.send(head + COIN_FRAMES[0])
+        for frame in COIN_FRAMES[1:] + COIN_FRAMES[:2]:
+            await asyncio.sleep(0.7)
+            await safe_edit(msg, content=head + frame)
+        await asyncio.sleep(0.5)
+
     if result == side:
         u["balance"] += amount * 2
-        tail = f"{COIN} and you won {COIN} **{fmt(amount * 2)}**!!"
+        tail = f"**{result}!** " + pick(WIN_LINES, amount * 2)
     else:
-        tail = f"{COIN} and you lost it all... :c"
+        tail = f"**{result}!** " + pick(LOSE_LINES, amount)
     store.touch()
-    await msg.edit(content=head + tail)
+    await safe_edit(msg, content=head + tail)
 
 
-# ── Slots ──
-SLOT_SPIN = os.getenv("SLOT_SPIN_EMOJI", "🎰")  # optional: animated custom emoji for spinning reels
+# ── Slots  →  asc slot <bet> ──
 SLOT_SYMBOLS = ["🍆", "💖", "🍒", "💰", "7️⃣"]
-# (symbol, multiplier, chance %)  → total return ≈ 90%
 SLOT_PAYOUTS = [("🍆", 1, 20.0), ("💖", 2, 20.0), ("🍒", 3, 5.0), ("💰", 4, 2.5), ("7️⃣", 10, 0.5)]
 
 
@@ -440,7 +547,7 @@ def roll_slots():
         acc += chance
         if roll < acc:
             return [sym, sym, sym], mult
-    while True:  # losing spin: anything that is not three of a kind
+    while True:
         reels = random.choices(SLOT_SYMBOLS, k=3)
         if len(set(reels)) > 1:
             return reels, 0
@@ -455,11 +562,11 @@ def slot_text(name: str, bet: int, reels, result: str = "") -> str:
     )
 
 
-@bot.hybrid_command(name="slots", aliases=["slot", "s"], description="Spin the slot machine")
+@bot.hybrid_command(name="slot", aliases=["slots", "s"], description="Spin the slot machine")
 async def slots(ctx, bet: str):
     amount, err = check_bet(ctx.author.id, bet)
     if err:
-        return await ctx.send(err)
+        return await fail(ctx, err)
     u = store.user(ctx.author.id)
     u["balance"] -= amount
     store.touch()
@@ -470,15 +577,33 @@ async def slots(ctx, bet: str):
     store.touch()
 
     name = safe_name(ctx.author)
-    msg = await ctx.send(slot_text(name, amount, [SLOT_SPIN] * 3))
-    await asyncio.sleep(1)
-    await msg.edit(content=slot_text(name, amount, [reels[0], SLOT_SPIN, reels[2]]))
-    await asyncio.sleep(1)
-    result = f"and won {COIN} {fmt(payout)}" if payout else "and won nothing... :c"
-    await msg.edit(content=slot_text(name, amount, reels, result))
+    spin = animated("slot_spin", "SLOT_SPIN_EMOJI")
+
+    def cell(i: int, stopped: int) -> str:
+        if i < stopped:
+            return reels[i]
+        return spin or random.choice(SLOT_SYMBOLS)  # animated emoji, or flickering symbols as fallback
+
+    msg = await ctx.send(slot_text(name, amount, [cell(i, 0) for i in range(3)]))
+    if spin:
+        stages = [(0, 1.0), (1, 1.0), (2, 1.0)]
+    else:  # no animated emoji: flicker the reels a few times, then stop them one by one
+        stages = [(0, 0.7), (0, 0.7), (0, 0.7), (1, 0.7), (1, 0.7), (2, 0.7), (2, 0.7)]
+    for stopped, delay in stages:
+        await asyncio.sleep(delay)
+        await safe_edit(msg, content=slot_text(name, amount, [cell(i, stopped) for i in range(3)]))
+    await asyncio.sleep(0.8)
+
+    if payout > amount:
+        result = pick(WIN_LINES, payout)
+    elif payout == amount:
+        result = pick(REFUND_LINES, payout)
+    else:
+        result = pick(LOSE_LINES, amount)
+    await safe_edit(msg, content=slot_text(name, amount, reels, result))
 
 
-# ── Blackjack ──
+# ── Blackjack  →  asc bj <bet> ──
 CARD_RANKS = ["A", "2", "3", "4", "5", "6", "7", "8", "9", "10", "J", "Q", "K"]
 CARD_SUITS = ["♠", "♥", "♦", "♣"]
 BJ_HIT, BJ_STAND = "👊", "🛑"
@@ -526,13 +651,13 @@ def bj_embed(member, bet, player, dealer, status, reveal=False, color=BJ_COLOR) 
     return e
 
 
-@bot.hybrid_command(name="blackjack", aliases=["bj"], description="Play blackjack against the dealer")
+@bot.hybrid_command(name="bj", aliases=["blackjack"], description="Play blackjack against the dealer")
 async def blackjack(ctx, bet: str):
     if ctx.author.id in ACTIVE_GAMES:
-        return await ctx.send("❌ You already have a blackjack game running.")
+        return await fail(ctx, "❌ You already have a blackjack game running.")
     amount, err = check_bet(ctx.author.id, bet)
     if err:
-        return await ctx.send(err)
+        return await fail(ctx, err)
     u = store.user(ctx.author.id)
     u["balance"] -= amount
     store.touch()
@@ -544,14 +669,14 @@ async def blackjack(ctx, bet: str):
     msg = None
     try:
         pv, dv = hand_value(player), hand_value(dealer)
-        if pv == 21 or dv == 21:  # natural blackjack check
+        if pv == 21 or dv == 21:
             if pv == dv:
-                payout, status, color = amount, "Both have blackjack, push!", 0xFEE75C
+                payout, status, color = amount, "Both have blackjack, " + pick(REFUND_LINES, amount), YELLOW
             elif pv == 21:
                 payout = int(amount * 2.5)
-                status, color = f"BLACKJACK! You won {COIN} {fmt(payout)}", 0x57F287
+                status, color = "BLACKJACK, " + pick(WIN_LINES, payout), GREEN
             else:
-                payout, status, color = 0, f"Dealer has blackjack! You lost {COIN} {fmt(amount)}", 0xED4245
+                payout, status, color = 0, "Dealer has blackjack, " + pick(LOSE_LINES, amount), RED
             u["balance"] += payout
             store.touch()
             return await ctx.send(embed=bj_embed(ctx.author, amount, player, dealer, status, True, color))
@@ -566,7 +691,6 @@ async def blackjack(ctx, bet: str):
         def check(p: discord.RawReactionActionEvent):
             return p.message_id == msg.id and p.user_id == ctx.author.id and str(p.emoji) in (BJ_HIT, BJ_STAND)
 
-        # Player turn: react 👊 to hit, 🛑 to stand (removing a reaction also counts, like OwO)
         while hand_value(player) < 21:
             waits = {
                 asyncio.create_task(bot.wait_for("raw_reaction_add", check=check)),
@@ -576,31 +700,35 @@ async def blackjack(ctx, bet: str):
             for t in pending:
                 t.cancel()
             if not done or str(done.pop().result().emoji) == BJ_STAND:
-                break  # stand (or timed out → auto stand)
+                break
             player.append(deck.pop())
             if hand_value(player) < 21:
-                await msg.edit(embed=bj_embed(ctx.author, amount, player, dealer, "game in progress"))
+                await safe_edit(msg, embed=bj_embed(ctx.author, amount, player, dealer, "game in progress"))
 
-        # Dealer turn
+        # Dealer turn (animated: flip the hidden card, then draw one card at a time)
         pv = hand_value(player)
         if pv <= 21:
+            await safe_edit(msg, embed=bj_embed(ctx.author, amount, player, dealer, "dealer reveals... 👀", True))
+            await asyncio.sleep(1)
             while hand_value(dealer) < 17:
                 dealer.append(deck.pop())
+                await safe_edit(msg, embed=bj_embed(ctx.author, amount, player, dealer, "dealer draws... 🃏", True))
+                await asyncio.sleep(1)
         dv = hand_value(dealer)
 
         if pv > 21:
-            payout, status, color = 0, f"You bust! You lost {COIN} {fmt(amount)}", 0xED4245
+            payout, status, color = 0, "You bust, " + pick(LOSE_LINES, amount), RED
         elif dv > 21:
-            payout, status, color = amount * 2, f"Dealer bust! You won {COIN} {fmt(amount * 2)}", 0x57F287
+            payout, status, color = amount * 2, "Dealer bust, " + pick(WIN_LINES, amount * 2), GREEN
         elif pv > dv:
-            payout, status, color = amount * 2, f"You won {COIN} {fmt(amount * 2)}", 0x57F287
+            payout, status, color = amount * 2, f"{pv} beats {dv}, " + pick(WIN_LINES, amount * 2), GREEN
         elif pv == dv:
-            payout, status, color = amount, "Push! Your bet was returned", 0xFEE75C
+            payout, status, color = amount, "Push, " + pick(REFUND_LINES, amount), YELLOW
         else:
-            payout, status, color = 0, f"Dealer wins! You lost {COIN} {fmt(amount)}", 0xED4245
+            payout, status, color = 0, f"Dealer's {dv} beats {pv}, " + pick(LOSE_LINES, amount), RED
         u["balance"] += payout
         store.touch()
-        await msg.edit(embed=bj_embed(ctx.author, amount, player, dealer, status, True, color))
+        await safe_edit(msg, embed=bj_embed(ctx.author, amount, player, dealer, status, True, color))
     finally:
         ACTIVE_GAMES.discard(ctx.author.id)
 
@@ -610,32 +738,38 @@ async def blackjack(ctx, bet: str):
 @is_owner_check()
 async def addmoney(ctx, member: discord.Member, amount: int):
     if amount <= 0:
-        return await ctx.send("❌ Amount must be positive.")
+        return await fail(ctx, "❌ Amount must be positive.")
     u = store.user(member.id)
     u["balance"] += amount
     store.touch()
-    await ctx.send(embed=embed("👑 Coins added", f"Added {COIN} **{fmt(amount)}** to {member.mention}.\nNew balance: {COIN} **{fmt(u['balance'])}**", 0x57F287))
+    e = card(member, "Coins added", color=GREEN, footer="Owner")
+    e.description = f"## 👑 {COIN} +{fmt(amount)}\n{member.mention}\n💰 New balance: {COIN} **{fmt(u['balance'])}**"
+    await ctx.send(embed=e)
 
 
 @bot.hybrid_command(name="removemoney", aliases=["removecoins"], description="(Owner) Remove coins from a user")
 @is_owner_check()
 async def removemoney(ctx, member: discord.Member, amount: int):
     if amount <= 0:
-        return await ctx.send("❌ Amount must be positive.")
+        return await fail(ctx, "❌ Amount must be positive.")
     u = store.user(member.id)
     u["balance"] = max(0, u["balance"] - amount)
     store.touch()
-    await ctx.send(embed=embed("👑 Coins removed", f"Removed {COIN} **{fmt(amount)}** from {member.mention}.\nNew balance: {COIN} **{fmt(u['balance'])}**"))
+    e = card(member, "Coins removed", color=RED, footer="Owner")
+    e.description = f"## 👑 {COIN} -{fmt(amount)}\n{member.mention}\n💰 New balance: {COIN} **{fmt(u['balance'])}**"
+    await ctx.send(embed=e)
 
 
 @bot.hybrid_command(name="setmoney", description="(Owner) Set a user's balance")
 @is_owner_check()
 async def setmoney(ctx, member: discord.Member, amount: int):
     if amount < 0:
-        return await ctx.send("❌ Amount can't be negative.")
+        return await fail(ctx, "❌ Amount can't be negative.")
     store.user(member.id)["balance"] = amount
     store.touch()
-    await ctx.send(embed=embed("👑 Balance set", f"{member.mention} now has {COIN} **{fmt(amount)}**."))
+    e = card(member, "Balance set", color=BRAND_COLOR, footer="Owner")
+    e.description = f"## 👑 {COIN} {fmt(amount)}\n{member.mention}"
+    await ctx.send(embed=e)
 
 
 # ───────────────────────── MODERATION ─────────────────────────
@@ -651,6 +785,11 @@ def can_act(ctx, target: discord.Member) -> Optional[str]:
     return None
 
 
+def mod_card(member, title, desc, color):
+    e = card(member, title, desc, color, footer="Moderation")
+    return e
+
+
 @bot.hybrid_command(name="kick", description="Kick a member")
 @commands.guild_only()
 @commands.has_permissions(kick_members=True)
@@ -658,9 +797,9 @@ def can_act(ctx, target: discord.Member) -> Optional[str]:
 async def kick(ctx, member: discord.Member, *, reason: str = "No reason provided"):
     err = can_act(ctx, member)
     if err:
-        return await ctx.send(err)
+        return await fail(ctx, err)
     await member.kick(reason=f"{ctx.author}: {reason}")
-    await ctx.send(embed=embed("👢 Member kicked", f"{member} was kicked.\n**Reason:** {reason}", 0xFEE75C))
+    await ctx.send(embed=mod_card(member, "Member kicked", f"👢 **{member}** was kicked.\n**Reason:** {reason}", YELLOW))
 
 
 @bot.hybrid_command(name="ban", description="Ban a member")
@@ -670,9 +809,9 @@ async def kick(ctx, member: discord.Member, *, reason: str = "No reason provided
 async def ban(ctx, member: discord.Member, *, reason: str = "No reason provided"):
     err = can_act(ctx, member)
     if err:
-        return await ctx.send(err)
+        return await fail(ctx, err)
     await member.ban(reason=f"{ctx.author}: {reason}", delete_message_days=0)
-    await ctx.send(embed=embed("🔨 Member banned", f"{member} was banned.\n**Reason:** {reason}", 0xED4245))
+    await ctx.send(embed=mod_card(member, "Member banned", f"🔨 **{member}** was banned.\n**Reason:** {reason}", RED))
 
 
 @bot.hybrid_command(name="unban", description="Unban a user by ID")
@@ -683,8 +822,8 @@ async def unban(ctx, user: discord.User):
     try:
         await ctx.guild.unban(user)
     except discord.NotFound:
-        return await ctx.send("❌ That user is not banned.")
-    await ctx.send(embed=embed("✅ User unbanned", f"{user} was unbanned.", 0x57F287))
+        return await fail(ctx, "❌ That user is not banned.")
+    await ctx.send(embed=notice(f"✅ **{user}** was unbanned.", GREEN))
 
 
 @bot.hybrid_command(name="timeout", aliases=["mute"], description="Timeout a member (minutes)")
@@ -694,11 +833,11 @@ async def unban(ctx, user: discord.User):
 async def timeout(ctx, member: discord.Member, minutes: int, *, reason: str = "No reason provided"):
     err = can_act(ctx, member)
     if err:
-        return await ctx.send(err)
+        return await fail(ctx, err)
     if not 1 <= minutes <= 40320:
-        return await ctx.send("❌ Minutes must be between 1 and 40320 (28 days).")
+        return await fail(ctx, "❌ Minutes must be between 1 and 40320 (28 days).")
     await member.timeout(datetime.timedelta(minutes=minutes), reason=f"{ctx.author}: {reason}")
-    await ctx.send(embed=embed("🔇 Member timed out", f"{member.mention} for **{minutes}** minute(s).\n**Reason:** {reason}", 0xFEE75C))
+    await ctx.send(embed=mod_card(member, "Member timed out", f"🔇 {member.mention} for **{minutes}** minute(s).\n**Reason:** {reason}", YELLOW))
 
 
 @bot.hybrid_command(name="untimeout", aliases=["unmute"], description="Remove a member's timeout")
@@ -707,7 +846,7 @@ async def timeout(ctx, member: discord.Member, minutes: int, *, reason: str = "N
 @commands.bot_has_permissions(moderate_members=True)
 async def untimeout(ctx, member: discord.Member):
     await member.timeout(None)
-    await ctx.send(embed=embed("🔊 Timeout removed", f"{member.mention} can talk again.", 0x57F287))
+    await ctx.send(embed=mod_card(member, "Timeout removed", f"🔊 {member.mention} can talk again.", GREEN))
 
 
 @bot.hybrid_command(name="purge", aliases=["clear"], description="Delete recent messages (1-100)")
@@ -716,9 +855,9 @@ async def untimeout(ctx, member: discord.Member):
 @commands.bot_has_permissions(manage_messages=True)
 async def purge(ctx, amount: int):
     if not 1 <= amount <= 100:
-        return await ctx.send("❌ Amount must be between 1 and 100.")
+        return await fail(ctx, "❌ Amount must be between 1 and 100.")
     await ctx.defer(ephemeral=True)
-    limit = amount if ctx.interaction else amount + 1  # prefix: also delete the command message
+    limit = amount if ctx.interaction else amount + 1
     deleted = await ctx.channel.purge(limit=limit)
     count = len(deleted) - (0 if ctx.interaction else 1)
     await ctx.send(f"🧹 Deleted **{max(count, 0)}** message(s).", ephemeral=True, delete_after=5)
@@ -730,11 +869,11 @@ async def purge(ctx, amount: int):
 async def warn(ctx, member: discord.Member, *, reason: str = "No reason provided"):
     err = can_act(ctx, member)
     if err:
-        return await ctx.send(err)
+        return await fail(ctx, err)
     warns = store.data["warns"].setdefault(str(ctx.guild.id), {}).setdefault(str(member.id), [])
     warns.append({"reason": reason, "mod": ctx.author.id, "time": int(time.time())})
     store.touch()
-    await ctx.send(embed=embed("⚠️ Member warned", f"{member.mention} now has **{len(warns)}** warning(s).\n**Reason:** {reason}", 0xFEE75C))
+    await ctx.send(embed=mod_card(member, "Member warned", f"⚠️ {member.mention} now has **{len(warns)}** warning(s).\n**Reason:** {reason}", YELLOW))
 
 
 @bot.hybrid_command(name="warnings", aliases=["warns"], description="Show a member's warnings")
@@ -743,9 +882,9 @@ async def warn(ctx, member: discord.Member, *, reason: str = "No reason provided
 async def warnings(ctx, member: discord.Member):
     warns = store.data["warns"].get(str(ctx.guild.id), {}).get(str(member.id), [])
     if not warns:
-        return await ctx.send(f"✅ {member.mention} has no warnings.")
+        return await ctx.send(embed=notice(f"✅ {member.mention} has no warnings.", GREEN))
     lines = [f"`{i + 1}.` {w['reason']} — <@{w['mod']}> • <t:{w['time']}:R>" for i, w in enumerate(warns[-10:])]
-    await ctx.send(embed=embed(f"⚠️ Warnings for {member.display_name}", "\n".join(lines), 0xFEE75C))
+    await ctx.send(embed=mod_card(member, f"Warnings for {member.display_name}", "\n".join(lines), YELLOW))
 
 
 @bot.hybrid_command(name="clearwarns", description="Clear all warnings of a member")
@@ -754,7 +893,7 @@ async def warnings(ctx, member: discord.Member):
 async def clearwarns(ctx, member: discord.Member):
     store.data["warns"].get(str(ctx.guild.id), {}).pop(str(member.id), None)
     store.touch()
-    await ctx.send(embed=embed("🧼 Warnings cleared", f"All warnings of {member.mention} were removed.", 0x57F287))
+    await ctx.send(embed=mod_card(member, "Warnings cleared", f"🧼 All warnings of {member.mention} were removed.", GREEN))
 
 
 @bot.hybrid_command(name="slowmode", description="Set channel slowmode in seconds (0 = off)")
@@ -763,9 +902,9 @@ async def clearwarns(ctx, member: discord.Member):
 @commands.bot_has_permissions(manage_channels=True)
 async def slowmode(ctx, seconds: int):
     if not 0 <= seconds <= 21600:
-        return await ctx.send("❌ Seconds must be between 0 and 21600.")
+        return await fail(ctx, "❌ Seconds must be between 0 and 21600.")
     await ctx.channel.edit(slowmode_delay=seconds)
-    await ctx.send(f"🐢 Slowmode set to **{seconds}s**." if seconds else "🐇 Slowmode disabled.")
+    await ctx.send(embed=notice(f"🐢 Slowmode set to **{seconds}s**." if seconds else "🐇 Slowmode disabled.", GREEN))
 
 
 @bot.hybrid_command(name="lock", description="Lock this channel for @everyone")
@@ -774,7 +913,7 @@ async def slowmode(ctx, seconds: int):
 @commands.bot_has_permissions(manage_channels=True)
 async def lock(ctx):
     await ctx.channel.set_permissions(ctx.guild.default_role, send_messages=False)
-    await ctx.send("🔒 Channel locked.")
+    await ctx.send(embed=notice("🔒 Channel locked.", YELLOW))
 
 
 @bot.hybrid_command(name="unlock", description="Unlock this channel for @everyone")
@@ -783,7 +922,7 @@ async def lock(ctx):
 @commands.bot_has_permissions(manage_channels=True)
 async def unlock(ctx):
     await ctx.channel.set_permissions(ctx.guild.default_role, send_messages=None)
-    await ctx.send("🔓 Channel unlocked.")
+    await ctx.send(embed=notice("🔓 Channel unlocked.", GREEN))
 
 
 # ───────────────────────── HELP PANEL (EN / TR) ─────────────────────────
@@ -791,7 +930,7 @@ HELP = {
     "economy": {
         "emoji": "💰", "en": "Economy", "tr": "Ekonomi",
         "cmds": [
-            ("money [user]", "Check your coin balance", "Coin bakiyeni gösterir"),
+            ("money [user]", "Check your wallet", "Cüzdanını gösterir"),
             ("daily", "Claim your daily coins (once per 24h, capped)", "Günlük coinini al (24 saatte bir, sınırlı)"),
             ("give <user> <amount>", "Send coins to another user", "Başka bir kullanıcıya coin gönder"),
             ("level [user]", "Show level and XP progress", "Seviye ve XP durumunu gösterir"),
@@ -801,9 +940,9 @@ HELP = {
     "games": {
         "emoji": "🎮", "en": "Games", "tr": "Oyunlar",
         "cmds": [
-            ("coinflip <bet> [h/t]", "Flip a coin, double your bet", "Yazı tura at, bahsini ikiye katla"),
-            ("slots <bet>", "Spin the slot machine", "Slot makinesini çevir"),
-            ("blackjack <bet>", "Blackjack: react 👊 to hit, 🛑 to stand", "Blackjack: 👊 kart çek, 🛑 dur"),
+            ("cf <bet> [h/t]", "Flip a coin, double your bet", "Yazı tura at, bahsini ikiye katla"),
+            ("slot <bet>", "Spin the slot machine", "Slot makinesini çevir"),
+            ("bj <bet>", "Blackjack: react 👊 to hit, 🛑 to stand", "Blackjack: 👊 kart çek, 🛑 dur"),
         ],
     },
     "moderation": {
@@ -963,7 +1102,7 @@ async def on_command_error(ctx, error):
         print("Unhandled error:", repr(error))
         msg = "❌ Something went wrong."
     try:
-        await ctx.send(msg, ephemeral=True)
+        await ctx.send(embed=notice(msg, RED), ephemeral=True)
     except discord.HTTPException:
         pass
 
