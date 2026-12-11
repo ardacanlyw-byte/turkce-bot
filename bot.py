@@ -618,7 +618,8 @@ def roll_slots():
 def slot_text(reels, pulled: bool, line: str, payout: Optional[int] = None, mult: int = 0,
               balance: int = 0) -> str:
     """Plain message (no embed): reel row with dividers + lever, then the result line."""
-    text = f"### ┃ {reels[0]} ┃ {reels[1]} ┃ {reels[2]} ┃　{lever_emoji(pulled)}\n{line}"
+    text = f"꧁༺ ✦ **𝐒𝐋𝐎𝐓** ✦ ༻꧂
+\n### ┃ {reels[0]} ┃ {reels[1]} ┃ {reels[2]} ┃　{lever_emoji(pulled)}\n{line}"
     if payout is not None:
         text += f"\n-# 💸 Payout {COIN} {fmt(payout)}" + (f" (x{mult})" if mult else "") + f"  •  💰 Balance {COIN} {fmt(balance)}"
     return text
