@@ -9,6 +9,7 @@ import datetime
 from typing import Optional
 
 import discord
+from PIL import Image, ImageDraw, ImageFont
 from discord.ext import commands, tasks
 from dotenv import load_dotenv
 from flask import Flask
@@ -24,10 +25,10 @@ DATA_FILE = "data.json"
 
 COIN = "🪙"
 START_BALANCE = 500
-DAILY_BASE = 200
+DAILY_MIN = 700         # lowest daily reward
 DAILY_PER_LEVEL = 25
-DAILY_MAX = 3000
-MAX_BET = 500_000
+DAILY_MAX = 2500        # highest daily reward
+MAX_BET = 275_000
 XP_COOLDOWN = 60
 BRAND_COLOR = 0x5865F2
 GREEN, RED, YELLOW, GOLD = 0x57F287, 0xED4245, 0xFEE75C, 0xF1C40F
@@ -89,7 +90,6 @@ class Store:
 
 store = Store()
 store.load_local()
-ACTIVE_GAMES = set()
 
 
 def fmt(n: int) -> str:
@@ -157,7 +157,7 @@ def notice(text: str, color: int = RED, title: Optional[str] = None) -> discord.
 
 
 async def fail(ctx, text: str):
-    return await ctx.send(embed=notice(text, RED))
+    return await ctx.send(embed=notice(text, RED), ephemeral=True)
 
 
 def level_up_embed(member: discord.Member, old_level: int, u: dict, reward: int) -> discord.Embed:
@@ -394,7 +394,7 @@ async def daily(ctx):
         e.description = f"⏳ Come back <t:{ready}:R>\n🔔 Ready at <t:{ready}:t>"
         return await ctx.send(embed=e)
     u["streak"] = u["streak"] + 1 if now - u["last_daily"] < 172800 else 1
-    amount = min(DAILY_MAX, DAILY_BASE + u["level"] * DAILY_PER_LEVEL + min(u["streak"], 7) * 20)
+    amount = random.randint(DAILY_MIN, DAILY_MAX)
     u["balance"] += amount
     u["last_daily"] = now
     store.touch()
@@ -495,6 +495,26 @@ async def safe_edit(msg, **kw):
         pass
 
 
+# ── Game guard: one game at a time per user + shared cooldown (cf / slot / bj) ──
+GAME_COOLDOWN = 5  # seconds a user must wait after a game ends
+BUSY: set = set()
+LAST_GAME: dict = {}
+
+
+def game_gate(uid: int) -> Optional[str]:
+    if uid in BUSY:
+        return "⏳ You already have a game running. Wait for it to finish."
+    left = LAST_GAME.get(uid, 0) + GAME_COOLDOWN - time.time()
+    if left > 0:
+        return f"⏳ Slow down! You can play again in **{left:.1f}s**."
+    return None
+
+
+def game_end(uid: int):
+    BUSY.discard(uid)
+    LAST_GAME[uid] = time.time()
+
+
 # ── Coinflip  →  asc cf <bet> [h/t] ──
 SIDES = {"h": "heads", "heads": "heads", "yazı": "heads", "t": "tails", "tails": "tails", "tura": "tails"}
 COIN_FRAMES = ["🪙", "🌑", "🪙", "🌕"]  # fallback "spin" if no animated emoji is uploaded
@@ -502,37 +522,43 @@ COIN_FRAMES = ["🪙", "🌑", "🪙", "🌕"]  # fallback "spin" if no animated
 
 @bot.hybrid_command(name="cf", aliases=["coinflip"], description="Flip a coin and double your bet")
 async def coinflip(ctx, bet: str, side: str = "heads"):
+    uid = ctx.author.id
+    wait = game_gate(uid)
+    if wait:
+        return await fail(ctx, wait)
     side = SIDES.get(side.lower())
     if not side:
         return await fail(ctx, "❌ Pick `heads` or `tails` (`h` / `t`).")
-    amount, err = check_bet(ctx.author.id, bet)
+    amount, err = check_bet(uid, bet)
     if err:
         return await fail(ctx, err)
-    u = store.user(ctx.author.id)
-    u["balance"] -= amount
-    store.touch()
 
-    head = f"**{safe_name(ctx.author)}** spent {COIN} **{fmt(amount)}** and chose **{side}**\nThe coin spins... "
-    spin = animated("coin_spin", "COIN_SPIN_EMOJI")
-    result = random.choice(["heads", "tails"])
+    BUSY.add(uid)
+    try:
+        u = store.user(uid)
+        u["balance"] -= amount
+        result = random.choice(["heads", "tails"])
+        if result == side:  # settle first, animate after (a crash can never eat the bet)
+            u["balance"] += amount * 2
+            tail = f"**{result}!** " + pick(WIN_LINES, amount * 2)
+        else:
+            tail = f"**{result}!** " + pick(LOSE_LINES, amount)
+        store.touch()
 
-    if spin:
-        msg = await ctx.send(head + spin)
-        await asyncio.sleep(2.5)
-    else:
-        msg = await ctx.send(head + COIN_FRAMES[0])
-        for frame in COIN_FRAMES[1:] + COIN_FRAMES[:2]:
-            await asyncio.sleep(0.7)
-            await safe_edit(msg, content=head + frame)
-        await asyncio.sleep(0.5)
-
-    if result == side:
-        u["balance"] += amount * 2
-        tail = f"**{result}!** " + pick(WIN_LINES, amount * 2)
-    else:
-        tail = f"**{result}!** " + pick(LOSE_LINES, amount)
-    store.touch()
-    await safe_edit(msg, content=head + tail)
+        head = f"**{safe_name(ctx.author)}** spent {COIN} **{fmt(amount)}** and chose **{side}**\nThe coin spins... "
+        spin = animated("coin_spin", "COIN_SPIN_EMOJI")
+        if spin:
+            msg = await ctx.send(head + spin)
+            await asyncio.sleep(2.5)
+        else:
+            msg = await ctx.send(head + COIN_FRAMES[0])
+            for frame in COIN_FRAMES[1:] + COIN_FRAMES[:2]:
+                await asyncio.sleep(0.7)
+                await safe_edit(msg, content=head + frame)
+            await asyncio.sleep(0.5)
+        await safe_edit(msg, content=head + tail)
+    finally:
+        game_end(uid)
 
 
 # ── Slots  →  asc slot <bet> ──
@@ -556,6 +582,11 @@ def sym_emoji(sym: str) -> str:
     return APP_EMOJIS.get(SLOT_EMOJI_NAMES.get(sym, ""), sym)
 
 
+def lever_emoji(pulled: bool) -> str:
+    """Optional emojis: slot_lever_up / slot_lever_down (animated or static). Fallback: 🕹️"""
+    return APP_EMOJIS.get("slot_lever_down" if pulled else "slot_lever_up", "🕹️")
+
+
 def roll_slots():
     roll = random.uniform(0, 100)
     acc = 0.0
@@ -569,54 +600,82 @@ def roll_slots():
             return reels, 0
 
 
-def slot_text(name: str, bet: int, reels, result: str = "") -> str:
+def slot_machine(reels, lever: str) -> str:
+    """Emoji-built machine: every emoji has the same width, so it always lines up."""
+    f, d = "🟥", "⬛"
     return (
-        "**`___SLOTS___`**\n"
-        f"` ` {reels[0]} {reels[1]} {reels[2]} ` ` {name} bet {COIN} {fmt(bet)}\n"
-        f"`|         |`   {result}\n"
-        "`|         |`"
+        f"{f * 7}{d}\n"
+        f"{f}{d}{reels[0]}{reels[1]}{reels[2]}{d}{f}{lever}\n"
+        f"{f * 7}{d}"
     )
+
+
+def slot_embed(member, reels, pulled: bool, line: str, color: int = 0x9B59B6,
+               bet: int = 0, payout: Optional[int] = None, mult: int = 0, balance: int = 0) -> discord.Embed:
+    e = discord.Embed(color=color)
+    e.set_author(name=f"{member.display_name} • SLOTS", icon_url=member.display_avatar.url)
+    e.description = f"{slot_machine(reels, lever_emoji(pulled))}\n\n{line}"
+    if payout is not None:
+        e.add_field(name="🎟️ Bet", value=f"{COIN} {fmt(bet)}")
+        e.add_field(name="💸 Payout", value=f"{COIN} {fmt(payout)}" + (f" • x{mult}" if mult else ""))
+        e.add_field(name="💰 Balance", value=f"{COIN} {fmt(balance)}")
+    e.set_footer(text=f"{FOOTER} • Slots")
+    return e
 
 
 @bot.hybrid_command(name="slot", aliases=["slots", "s"], description="Spin the slot machine")
 async def slots(ctx, bet: str):
-    amount, err = check_bet(ctx.author.id, bet)
+    uid = ctx.author.id
+    wait = game_gate(uid)
+    if wait:
+        return await fail(ctx, wait)
+    amount, err = check_bet(uid, bet)
     if err:
         return await fail(ctx, err)
-    u = store.user(ctx.author.id)
-    u["balance"] -= amount
-    store.touch()
 
-    reels, mult = roll_slots()
-    payout = amount * mult
-    u["balance"] += payout
-    store.touch()
+    BUSY.add(uid)
+    try:
+        u = store.user(uid)
+        u["balance"] -= amount
+        reels, mult = roll_slots()
+        payout = amount * mult
+        u["balance"] += payout
+        store.touch()
 
-    name = safe_name(ctx.author)
-    spin = animated("slot_spin", "SLOT_SPIN_EMOJI")
+        name = safe_name(ctx.author)
+        spin = animated("slot_spin", "SLOT_SPIN_EMOJI")
 
-    def cell(i: int, stopped: int) -> str:
-        if i < stopped:
-            return sym_emoji(reels[i])
-        return spin or sym_emoji(random.choice(SLOT_SYMBOLS))  # animated emoji, or flickering symbols as fallback
+        def cell(i: int, stopped: int) -> str:
+            if i < stopped:
+                return sym_emoji(reels[i])
+            return spin or sym_emoji(random.choice(SLOT_SYMBOLS))  # animated emoji, or flickering symbols
 
-    msg = await ctx.send(slot_text(name, amount, [cell(i, 0) for i in range(3)]))
-    if spin:
-        stages = [(0, 1.0), (1, 1.0), (2, 1.0)]
-    else:  # no animated emoji: flicker the reels a few times, then stop them one by one
-        stages = [(0, 0.7), (0, 0.7), (0, 0.7), (1, 0.7), (1, 0.7), (2, 0.7), (2, 0.7)]
-    for stopped, delay in stages:
-        await asyncio.sleep(delay)
-        await safe_edit(msg, content=slot_text(name, amount, [cell(i, stopped) for i in range(3)]))
-    await asyncio.sleep(0.8)
+        def frame(stopped: int):
+            return [cell(i, stopped) for i in range(3)]
 
-    if payout > amount:
-        result = pick(WIN_LINES, payout)
-    elif payout == amount:
-        result = pick(REFUND_LINES, payout)
-    else:
-        result = pick(LOSE_LINES, amount)
-    await safe_edit(msg, content=slot_text(name, amount, [sym_emoji(r) for r in reels], result))
+        spinning = f"**{name}** bet {COIN} **{fmt(amount)}**\n*The reels are spinning...*"
+        msg = await ctx.send(embed=slot_embed(ctx.author, frame(0), False, spinning))  # lever starts up
+        if spin:
+            stages = [(0, 1.0), (1, 1.0), (2, 1.0)]
+        else:  # no animated emoji: flicker the reels, then stop them one by one
+            stages = [(0, 0.7), (0, 0.7), (0, 0.7), (1, 0.7), (1, 0.7), (2, 0.7), (2, 0.7)]
+        for stopped, delay in stages:
+            await asyncio.sleep(delay)
+            await safe_edit(msg, embed=slot_embed(ctx.author, frame(stopped), True, spinning))
+        await asyncio.sleep(0.8)
+
+        if payout > amount:
+            result, color = pick(WIN_LINES, payout), GREEN
+        elif payout == amount:
+            result, color = pick(REFUND_LINES, payout), YELLOW
+        else:
+            result, color = pick(LOSE_LINES, amount), RED
+        final = f"**{name}** bet {COIN} **{fmt(amount)}** {result}"
+        await safe_edit(msg, embed=slot_embed(
+            ctx.author, [sym_emoji(r) for r in reels], True, final, color,  # lever stays down
+            amount, payout, mult, u["balance"]))
+    finally:
+        game_end(uid)
 
 
 # ── Blackjack  →  asc bj <bet> ──
@@ -649,43 +708,117 @@ def hand_value(cards) -> int:
     return total
 
 
-def show_hand(cards, hide_second=False) -> str:
-    shown = [f"`{r}{s}`" for r, s in cards]
-    if hide_second:
-        shown[1] = "`??`"
-    return " ".join(shown)
+# ── Card renderer (Pillow): draws real playing cards as an image ──
+CARD_W, CARD_H, CARD_STEP = 96, 136, 58
+_FONTS: dict = {}
 
 
-def bj_embed(member, bet, player, dealer, status, reveal=False, color=BJ_COLOR) -> discord.Embed:
-    e = discord.Embed(color=color)
+def _font(size: int):
+    if size not in _FONTS:
+        try:
+            _FONTS[size] = ImageFont.load_default(size=size)
+        except TypeError:  # very old Pillow
+            _FONTS[size] = ImageFont.load_default()
+    return _FONTS[size]
+
+
+def _draw_suit(d, suit: str, cx: float, cy: float, s: float, col):
+    if suit == "♥":
+        for dx in (-0.27, 0.27):
+            d.ellipse((cx + dx * s - 0.3 * s, cy - 0.2 * s - 0.3 * s, cx + dx * s + 0.3 * s, cy - 0.2 * s + 0.3 * s), fill=col)
+        d.polygon([(cx - 0.52 * s, cy - 0.02 * s), (cx + 0.52 * s, cy - 0.02 * s), (cx, cy + 0.64 * s)], fill=col)
+    elif suit == "♦":
+        d.polygon([(cx, cy - 0.64 * s), (cx + 0.44 * s, cy), (cx, cy + 0.64 * s), (cx - 0.44 * s, cy)], fill=col)
+    elif suit == "♠":
+        for dx in (-0.27, 0.27):
+            d.ellipse((cx + dx * s - 0.3 * s, cy + 0.1 * s - 0.3 * s, cx + dx * s + 0.3 * s, cy + 0.1 * s + 0.3 * s), fill=col)
+        d.polygon([(cx - 0.52 * s, cy + 0.02 * s), (cx + 0.52 * s, cy + 0.02 * s), (cx, cy - 0.66 * s)], fill=col)
+        d.polygon([(cx, cy + 0.1 * s), (cx - 0.2 * s, cy + 0.66 * s), (cx + 0.2 * s, cy + 0.66 * s)], fill=col)
+    else:  # ♣
+        for dx, dy in ((0, -0.3), (-0.3, 0.1), (0.3, 0.1)):
+            d.ellipse((cx + dx * s - 0.24 * s, cy + dy * s - 0.24 * s, cx + dx * s + 0.24 * s, cy + dy * s + 0.24 * s), fill=col)
+        d.polygon([(cx, cy + 0.05 * s), (cx - 0.2 * s, cy + 0.66 * s), (cx + 0.2 * s, cy + 0.66 * s)], fill=col)
+
+
+def _draw_card(img, x: int, y: int, rank: str, suit: str, back: bool = False):
+    d = ImageDraw.Draw(img)
+    box = (x, y, x + CARD_W, y + CARD_H)
+    if back:
+        d.rounded_rectangle(box, 10, fill=(43, 76, 155, 255), outline=(255, 255, 255, 255), width=3)
+        d.rounded_rectangle((x + 9, y + 9, x + CARD_W - 9, y + CARD_H - 9), 6, outline=(150, 180, 240, 255), width=2)
+        for gx in range(x + 24, x + CARD_W - 12, 24):
+            for gy in range(y + 26, y + CARD_H - 14, 26):
+                d.polygon([(gx, gy - 9), (gx + 9, gy), (gx, gy + 9), (gx - 9, gy)], fill=(95, 130, 215, 255))
+        return
+    d.rounded_rectangle(box, 10, fill=(255, 255, 255, 255), outline=(185, 185, 190, 255), width=2)
+    col = (205, 30, 45, 255) if suit in "♥♦" else (25, 25, 32, 255)
+    d.text((x + 8, y + 3), rank, font=_font(30), fill=col)
+    _draw_suit(d, suit, x + 18, y + 55, 14, col)
+    _draw_suit(d, suit, x + CARD_W * 0.56, y + CARD_H * 0.58, 34, col)
+
+
+def render_table(player, dealer, hide_dealer: bool) -> io.BytesIO:
+    pad, label_h = 10, 24
+    n = max(len(player), len(dealer))
+    width = max(380, pad * 2 + CARD_W + (n - 1) * CARD_STEP)
+    height = pad + label_h + CARD_H + 10 + label_h + CARD_H + pad
+    img = Image.new("RGBA", (width, height), (0, 0, 0, 0))
+    d = ImageDraw.Draw(img)
+    gray = (150, 155, 165, 255)
+    y1 = pad + label_h
+    y2 = y1 + CARD_H + 10 + label_h
+    d.text((pad, pad), "DEALER", font=_font(16), fill=gray)
+    d.text((pad, y1 + CARD_H + 10), "YOU", font=_font(16), fill=gray)
+    for i, (r, s) in enumerate(dealer):
+        _draw_card(img, pad + i * CARD_STEP, y1, r, s, back=(hide_dealer and i == 1))
+    for i, (r, s) in enumerate(player):
+        _draw_card(img, pad + i * CARD_STEP, y2, r, s)
+    buf = io.BytesIO()
+    img.save(buf, "PNG")
+    buf.seek(0)
+    return buf
+# ── end card renderer ──
+
+
+def bj_embed(member, bet, player, dealer, status, reveal=False, color=BJ_COLOR):
+    e = discord.Embed(color=color, description=f"🎲 ~ {status}")
     e.set_author(name=f"{member.display_name}, you bet {fmt(bet)} to play blackjack",
                  icon_url=member.display_avatar.url)
     dealer_score = hand_value(dealer) if reveal else f"{card_value(dealer[0][0])}+?"
-    e.add_field(name=f"Dealer `[{dealer_score}]`", value=show_hand(dealer, hide_second=not reveal))
-    e.add_field(name=f"{member.display_name} `[{hand_value(player)}]`", value=show_hand(player))
-    e.add_field(name="​", value=f"🎲 ~ {status}", inline=False)
-    return e
+    e.add_field(name="🎩 Dealer", value=f"`{dealer_score}`")
+    e.add_field(name=f"👤 {member.display_name}", value=f"`{hand_value(player)}`")
+    e.add_field(name="💰 Bet", value=f"{COIN} {fmt(bet)}")
+    e.set_image(url="attachment://table.png")
+    file = discord.File(render_table(player, dealer, hide_dealer=not reveal), filename="table.png")
+    return e, file
+
+
+async def bj_edit(msg, *args, **kw):
+    e, f = bj_embed(*args, **kw)
+    await safe_edit(msg, embed=e, attachments=[f])
 
 
 @bot.hybrid_command(name="bj", aliases=["blackjack"], description="Play blackjack against the dealer")
 async def blackjack(ctx, bet: str):
-    if ctx.author.id in ACTIVE_GAMES:
-        return await fail(ctx, "❌ You already have a blackjack game running.")
-    amount, err = check_bet(ctx.author.id, bet)
+    uid = ctx.author.id
+    wait = game_gate(uid)
+    if wait:
+        return await fail(ctx, wait)
+    amount, err = check_bet(uid, bet)
     if err:
         return await fail(ctx, err)
-    u = store.user(ctx.author.id)
-    u["balance"] -= amount
-    store.touch()
-    ACTIVE_GAMES.add(ctx.author.id)
 
-    deck = make_deck()
-    player = [deck.pop(), deck.pop()]
-    dealer = [deck.pop(), deck.pop()]
-    msg = None
+    BUSY.add(uid)
     try:
+        u = store.user(uid)
+        u["balance"] -= amount
+        store.touch()
+
+        deck = make_deck()
+        player = [deck.pop(), deck.pop()]
+        dealer = [deck.pop(), deck.pop()]
         pv, dv = hand_value(player), hand_value(dealer)
-        if pv == 21 or dv == 21:
+        if pv == 21 or dv == 21:  # natural blackjack check
             if pv == dv:
                 payout, status, color = amount, "Both have blackjack, " + pick(REFUND_LINES, amount), YELLOW
             elif pv == 21:
@@ -695,9 +828,11 @@ async def blackjack(ctx, bet: str):
                 payout, status, color = 0, "Dealer has blackjack, " + pick(LOSE_LINES, amount), RED
             u["balance"] += payout
             store.touch()
-            return await ctx.send(embed=bj_embed(ctx.author, amount, player, dealer, status, True, color))
+            e, f = bj_embed(ctx.author, amount, player, dealer, status, True, color)
+            return await ctx.send(embed=e, file=f)
 
-        msg = await ctx.send(embed=bj_embed(ctx.author, amount, player, dealer, "game in progress"))
+        e, f = bj_embed(ctx.author, amount, player, dealer, "game in progress")
+        msg = await ctx.send(embed=e, file=f)
         try:
             await msg.add_reaction(BJ_HIT)
             await msg.add_reaction(BJ_STAND)
@@ -705,8 +840,9 @@ async def blackjack(ctx, bet: str):
             pass
 
         def check(p: discord.RawReactionActionEvent):
-            return p.message_id == msg.id and p.user_id == ctx.author.id and str(p.emoji) in (BJ_HIT, BJ_STAND)
+            return p.message_id == msg.id and p.user_id == uid and str(p.emoji) in (BJ_HIT, BJ_STAND)
 
+        # Player turn: react 👊 to hit, 🛑 to stand (removing a reaction also counts)
         while hand_value(player) < 21:
             waits = {
                 asyncio.create_task(bot.wait_for("raw_reaction_add", check=check)),
@@ -719,16 +855,16 @@ async def blackjack(ctx, bet: str):
                 break
             player.append(deck.pop())
             if hand_value(player) < 21:
-                await safe_edit(msg, embed=bj_embed(ctx.author, amount, player, dealer, "game in progress"))
+                await bj_edit(msg, ctx.author, amount, player, dealer, "game in progress")
 
         # Dealer turn (animated: flip the hidden card, then draw one card at a time)
         pv = hand_value(player)
         if pv <= 21:
-            await safe_edit(msg, embed=bj_embed(ctx.author, amount, player, dealer, "dealer reveals... 👀", True))
+            await bj_edit(msg, ctx.author, amount, player, dealer, "dealer reveals... 👀", True)
             await asyncio.sleep(1)
             while hand_value(dealer) < 17:
                 dealer.append(deck.pop())
-                await safe_edit(msg, embed=bj_embed(ctx.author, amount, player, dealer, "dealer draws... 🃏", True))
+                await bj_edit(msg, ctx.author, amount, player, dealer, "dealer draws... 🃏", True)
                 await asyncio.sleep(1)
         dv = hand_value(dealer)
 
@@ -744,9 +880,9 @@ async def blackjack(ctx, bet: str):
             payout, status, color = 0, f"Dealer's {dv} beats {pv}, " + pick(LOSE_LINES, amount), RED
         u["balance"] += payout
         store.touch()
-        await safe_edit(msg, embed=bj_embed(ctx.author, amount, player, dealer, status, True, color))
+        await bj_edit(msg, ctx.author, amount, player, dealer, status, True, color)
     finally:
-        ACTIVE_GAMES.discard(ctx.author.id)
+        game_end(uid)
 
 
 # ───────────────────────── OWNER COMMANDS ─────────────────────────
