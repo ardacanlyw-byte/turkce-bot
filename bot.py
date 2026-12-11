@@ -601,13 +601,9 @@ def roll_slots():
 
 
 def slot_machine(reels, lever: str) -> str:
-    """Emoji-built machine: every emoji has the same width, so it always lines up."""
-    f, d = "🟥", "⬛"
-    return (
-        f"{f * 7}{d}\n"
-        f"{f}{d}{reels[0]}{reels[1]}{reels[2]}{d}{f}{lever}\n"
-        f"{f * 7}{d}"
-    )
+    """Clean single-row machine: reels split by thin dividers, lever on the right.
+    The '##' heading makes the emojis render larger in the embed."""
+    return f"## ┃ {reels[0]} ┃ {reels[1]} ┃ {reels[2]} ┃　{lever}"
 
 
 def slot_embed(member, reels, pulled: bool, line: str, color: int = 0x9B59B6,
