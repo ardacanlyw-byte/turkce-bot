@@ -1,5 +1,6 @@
 import os
 import io
+import math
 import json
 import time
 import random
@@ -224,12 +225,14 @@ def is_owner_check():
 # Upload animated GIFs in the Developer Portal → your app → "Emojis" tab,
 # name them  slot_spin  and  coin_spin . The bot finds them automatically.
 APP_EMOJIS: dict = {}
+APP_EMOJI_URLS: dict = {}
 
 
 async def load_app_emojis():
     try:
         for em in await bot.fetch_application_emojis():
             APP_EMOJIS[em.name] = str(em)
+            APP_EMOJI_URLS[em.name] = getattr(em, "url", None)
         print("Application emojis:", ", ".join(APP_EMOJIS) or "none")
     except Exception as e:
         print("Could not load application emojis:", e)
@@ -497,21 +500,33 @@ async def safe_edit(msg, **kw):
 
 # ── Game guard: per-game cooldown (cf, slot and bj each have their own timer) ──
 GAME_COOLDOWN = 10  # seconds a user must wait after a game ends, separately for each game
-BUSY: set = set()   # {(user_id, game)}
+BUSY: dict = {}   # {(user_id, game): start time}
+GAME_EST = {"slot": 6, "cf": 5}  # rough animation length in seconds (bj has no fixed length)
 LAST_GAME: dict = {}  # {(user_id, game): timestamp}
 
 
 def game_gate(uid: int, game: str) -> Optional[str]:
-    if (uid, game) in BUSY:
-        return "⏳ You already have this game running. Wait for it to finish."
+    started = BUSY.get((uid, game))
+    if started is not None:
+        est = GAME_EST.get(game)
+        if est:
+            secs = math.ceil(max(0, started + est - time.time()) + GAME_COOLDOWN)
+            return f"⏳ Your **{game}** game is still running. Try again in about **{secs}s**."
+        return (f"⏳ Your **{game}** game is still running. "
+                f"When it ends, wait **{GAME_COOLDOWN}s** before playing it again.")
     left = LAST_GAME.get((uid, game), 0) + GAME_COOLDOWN - time.time()
     if left > 0:
-        return f"⏳ Slow down! You can play **{game}** again in **{left:.1f}s**."
+        return f"⏳ Wait **{math.ceil(left)}s** before playing **{game}** again."
     return None
 
 
+async def cooldown_reply(ctx, text: str):
+    """Cooldown warning with the remaining seconds; it deletes itself after 6 seconds."""
+    await ctx.send(embed=notice(text, RED), delete_after=6)
+
+
 def game_end(uid: int, game: str):
-    BUSY.discard((uid, game))
+    BUSY.pop((uid, game), None)
     LAST_GAME[(uid, game)] = time.time()
 
 
@@ -525,7 +540,7 @@ async def coinflip(ctx, bet: str, side: str = "heads"):
     uid = ctx.author.id
     wait = game_gate(uid, "cf")
     if wait:
-        return await fail(ctx, wait)
+        return await cooldown_reply(ctx, wait)
     side = SIDES.get(side.lower())
     if not side:
         return await fail(ctx, "❌ Pick `heads` or `tails` (`h` / `t`).")
@@ -533,7 +548,7 @@ async def coinflip(ctx, bet: str, side: str = "heads"):
     if err:
         return await fail(ctx, err)
 
-    BUSY.add((uid, "cf"))
+    BUSY[(uid, "cf")] = time.time()
     try:
         u = store.user(uid)
         u["balance"] -= amount
@@ -583,7 +598,7 @@ def sym_emoji(sym: str) -> str:
 
 
 def lever_emoji(pulled: bool) -> str:
-    """Optional emojis: slot_lever_up / slot_lever_down (animated or static). Fallback: 🕹️"""
+    """Optional emojis: slot_lever_up / slot_lever_down. Fallback: 🕹️"""
     return APP_EMOJIS.get("slot_lever_down" if pulled else "slot_lever_up", "🕹️")
 
 
@@ -600,10 +615,10 @@ def roll_slots():
             return reels, 0
 
 
-def slot_machine(reels, lever: str) -> str:
-    """Clean single-row machine: reels split by thin dividers, lever on the right.
+def slot_machine(reels, lever: str = "") -> str:
+    """Clean single-row machine: reels split by thin dividers.
     The '##' heading makes the emojis render larger in the embed."""
-    return f"## ┃ {reels[0]} ┃ {reels[1]} ┃ {reels[2]} ┃　{lever}"
+    return f"## ┃ {reels[0]} ┃ {reels[1]} ┃ {reels[2]} ┃" + (f"　{lever}" if lever else "")
 
 
 def slot_embed(member, reels, pulled: bool, line: str, color: int = 0x9B59B6,
@@ -624,12 +639,12 @@ async def slots(ctx, bet: str):
     uid = ctx.author.id
     wait = game_gate(uid, "slot")
     if wait:
-        return await fail(ctx, wait)
+        return await cooldown_reply(ctx, wait)
     amount, err = check_bet(uid, bet)
     if err:
         return await fail(ctx, err)
 
-    BUSY.add((uid, "slot"))
+    BUSY[(uid, "slot")] = time.time()
     try:
         u = store.user(uid)
         u["balance"] -= amount
@@ -808,12 +823,12 @@ async def blackjack(ctx, bet: str):
     uid = ctx.author.id
     wait = game_gate(uid, "bj")
     if wait:
-        return await fail(ctx, wait)
+        return await cooldown_reply(ctx, wait)
     amount, err = check_bet(uid, bet)
     if err:
         return await fail(ctx, err)
 
-    BUSY.add((uid, "bj"))
+    BUSY[(uid, "bj")] = time.time()
     try:
         u = store.user(uid)
         u["balance"] -= amount
