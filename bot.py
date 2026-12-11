@@ -495,24 +495,24 @@ async def safe_edit(msg, **kw):
         pass
 
 
-# ── Game guard: one game at a time per user + shared cooldown (cf / slot / bj) ──
-GAME_COOLDOWN = 5  # seconds a user must wait after a game ends
-BUSY: set = set()
-LAST_GAME: dict = {}
+# ── Game guard: per-game cooldown (cf, slot and bj each have their own timer) ──
+GAME_COOLDOWN = 10  # seconds a user must wait after a game ends, separately for each game
+BUSY: set = set()   # {(user_id, game)}
+LAST_GAME: dict = {}  # {(user_id, game): timestamp}
 
 
-def game_gate(uid: int) -> Optional[str]:
-    if uid in BUSY:
-        return "⏳ You already have a game running. Wait for it to finish."
-    left = LAST_GAME.get(uid, 0) + GAME_COOLDOWN - time.time()
+def game_gate(uid: int, game: str) -> Optional[str]:
+    if (uid, game) in BUSY:
+        return "⏳ You already have this game running. Wait for it to finish."
+    left = LAST_GAME.get((uid, game), 0) + GAME_COOLDOWN - time.time()
     if left > 0:
-        return f"⏳ Slow down! You can play again in **{left:.1f}s**."
+        return f"⏳ Slow down! You can play **{game}** again in **{left:.1f}s**."
     return None
 
 
-def game_end(uid: int):
-    BUSY.discard(uid)
-    LAST_GAME[uid] = time.time()
+def game_end(uid: int, game: str):
+    BUSY.discard((uid, game))
+    LAST_GAME[(uid, game)] = time.time()
 
 
 # ── Coinflip  →  asc cf <bet> [h/t] ──
@@ -523,7 +523,7 @@ COIN_FRAMES = ["🪙", "🌑", "🪙", "🌕"]  # fallback "spin" if no animated
 @bot.hybrid_command(name="cf", aliases=["coinflip"], description="Flip a coin and double your bet")
 async def coinflip(ctx, bet: str, side: str = "heads"):
     uid = ctx.author.id
-    wait = game_gate(uid)
+    wait = game_gate(uid, "cf")
     if wait:
         return await fail(ctx, wait)
     side = SIDES.get(side.lower())
@@ -533,7 +533,7 @@ async def coinflip(ctx, bet: str, side: str = "heads"):
     if err:
         return await fail(ctx, err)
 
-    BUSY.add(uid)
+    BUSY.add((uid, "cf"))
     try:
         u = store.user(uid)
         u["balance"] -= amount
@@ -558,7 +558,7 @@ async def coinflip(ctx, bet: str, side: str = "heads"):
             await asyncio.sleep(0.5)
         await safe_edit(msg, content=head + tail)
     finally:
-        game_end(uid)
+        game_end(uid, "cf")
 
 
 # ── Slots  →  asc slot <bet> ──
@@ -622,14 +622,14 @@ def slot_embed(member, reels, pulled: bool, line: str, color: int = 0x9B59B6,
 @bot.hybrid_command(name="slot", aliases=["slots", "s"], description="Spin the slot machine")
 async def slots(ctx, bet: str):
     uid = ctx.author.id
-    wait = game_gate(uid)
+    wait = game_gate(uid, "slot")
     if wait:
         return await fail(ctx, wait)
     amount, err = check_bet(uid, bet)
     if err:
         return await fail(ctx, err)
 
-    BUSY.add(uid)
+    BUSY.add((uid, "slot"))
     try:
         u = store.user(uid)
         u["balance"] -= amount
@@ -671,7 +671,7 @@ async def slots(ctx, bet: str):
             ctx.author, [sym_emoji(r) for r in reels], True, final, color,  # lever stays down
             amount, payout, mult, u["balance"]))
     finally:
-        game_end(uid)
+        game_end(uid, "slot")
 
 
 # ── Blackjack  →  asc bj <bet> ──
@@ -705,7 +705,14 @@ def hand_value(cards) -> int:
 
 
 # ── Card renderer (Pillow): draws real playing cards as an image ──
-CARD_W, CARD_H, CARD_STEP = 96, 136, 58
+CARD_SCALE = 0.5  # make the cards smaller/bigger here (1.0 = old big size)
+
+
+def u(v: float) -> int:
+    return max(1, int(round(v * CARD_SCALE)))
+
+
+CARD_W, CARD_H, CARD_STEP = u(96), u(136), u(58)
 _FONTS: dict = {}
 
 
@@ -740,31 +747,33 @@ def _draw_card(img, x: int, y: int, rank: str, suit: str, back: bool = False):
     d = ImageDraw.Draw(img)
     box = (x, y, x + CARD_W, y + CARD_H)
     if back:
-        d.rounded_rectangle(box, 10, fill=(43, 76, 155, 255), outline=(255, 255, 255, 255), width=3)
-        d.rounded_rectangle((x + 9, y + 9, x + CARD_W - 9, y + CARD_H - 9), 6, outline=(150, 180, 240, 255), width=2)
-        for gx in range(x + 24, x + CARD_W - 12, 24):
-            for gy in range(y + 26, y + CARD_H - 14, 26):
-                d.polygon([(gx, gy - 9), (gx + 9, gy), (gx, gy + 9), (gx - 9, gy)], fill=(95, 130, 215, 255))
+        d.rounded_rectangle(box, u(10), fill=(43, 76, 155, 255), outline=(255, 255, 255, 255), width=u(3))
+        d.rounded_rectangle((x + u(9), y + u(9), x + CARD_W - u(9), y + CARD_H - u(9)), u(6),
+                            outline=(150, 180, 240, 255), width=max(1, u(2)))
+        for gx in range(x + u(24), x + CARD_W - u(12), u(24)):
+            for gy in range(y + u(26), y + CARD_H - u(14), u(26)):
+                r = u(9)
+                d.polygon([(gx, gy - r), (gx + r, gy), (gx, gy + r), (gx - r, gy)], fill=(95, 130, 215, 255))
         return
-    d.rounded_rectangle(box, 10, fill=(255, 255, 255, 255), outline=(185, 185, 190, 255), width=2)
+    d.rounded_rectangle(box, u(10), fill=(255, 255, 255, 255), outline=(185, 185, 190, 255), width=max(1, u(2)))
     col = (205, 30, 45, 255) if suit in "♥♦" else (25, 25, 32, 255)
-    d.text((x + 8, y + 3), rank, font=_font(30), fill=col)
-    _draw_suit(d, suit, x + 18, y + 55, 14, col)
-    _draw_suit(d, suit, x + CARD_W * 0.56, y + CARD_H * 0.58, 34, col)
+    d.text((x + u(8), y + u(3)), rank, font=_font(u(30)), fill=col)
+    _draw_suit(d, suit, x + u(18), y + u(55), u(14), col)
+    _draw_suit(d, suit, x + CARD_W * 0.56, y + CARD_H * 0.58, u(34), col)
 
 
 def render_table(player, dealer, hide_dealer: bool) -> io.BytesIO:
-    pad, label_h = 10, 24
+    pad, label_h = u(10), u(22)
     n = max(len(player), len(dealer))
-    width = max(380, pad * 2 + CARD_W + (n - 1) * CARD_STEP)
-    height = pad + label_h + CARD_H + 10 + label_h + CARD_H + pad
+    width = max(u(260), pad * 2 + CARD_W + (n - 1) * CARD_STEP)
+    height = pad + label_h + CARD_H + u(8) + label_h + CARD_H + pad
     img = Image.new("RGBA", (width, height), (0, 0, 0, 0))
     d = ImageDraw.Draw(img)
     gray = (150, 155, 165, 255)
     y1 = pad + label_h
-    y2 = y1 + CARD_H + 10 + label_h
-    d.text((pad, pad), "DEALER", font=_font(16), fill=gray)
-    d.text((pad, y1 + CARD_H + 10), "YOU", font=_font(16), fill=gray)
+    y2 = y1 + CARD_H + u(8) + label_h
+    d.text((pad, pad), "DEALER", font=_font(u(16)), fill=gray)
+    d.text((pad, y1 + CARD_H + u(8)), "YOU", font=_font(u(16)), fill=gray)
     for i, (r, s) in enumerate(dealer):
         _draw_card(img, pad + i * CARD_STEP, y1, r, s, back=(hide_dealer and i == 1))
     for i, (r, s) in enumerate(player):
@@ -797,14 +806,14 @@ async def bj_edit(msg, *args, **kw):
 @bot.hybrid_command(name="bj", aliases=["blackjack"], description="Play blackjack against the dealer")
 async def blackjack(ctx, bet: str):
     uid = ctx.author.id
-    wait = game_gate(uid)
+    wait = game_gate(uid, "bj")
     if wait:
         return await fail(ctx, wait)
     amount, err = check_bet(uid, bet)
     if err:
         return await fail(ctx, err)
 
-    BUSY.add(uid)
+    BUSY.add((uid, "bj"))
     try:
         u = store.user(uid)
         u["balance"] -= amount
@@ -878,7 +887,7 @@ async def blackjack(ctx, bet: str):
         store.touch()
         await bj_edit(msg, ctx.author, amount, player, dealer, status, True, color)
     finally:
-        game_end(uid)
+        game_end(uid, "bj")
 
 
 # ───────────────────────── OWNER COMMANDS ─────────────────────────
