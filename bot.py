@@ -615,23 +615,13 @@ def roll_slots():
             return reels, 0
 
 
-def slot_machine(reels, lever: str = "") -> str:
-    """Clean single-row machine: reels split by thin dividers.
-    The '##' heading makes the emojis render larger in the embed."""
-    return f"## ┃ {reels[0]} ┃ {reels[1]} ┃ {reels[2]} ┃" + (f"　{lever}" if lever else "")
-
-
-def slot_embed(member, reels, pulled: bool, line: str, color: int = 0x9B59B6,
-               bet: int = 0, payout: Optional[int] = None, mult: int = 0, balance: int = 0) -> discord.Embed:
-    e = discord.Embed(color=color)
-    e.set_author(name=f"{member.display_name} • SLOTS", icon_url=member.display_avatar.url)
-    e.description = f"{slot_machine(reels, lever_emoji(pulled))}\n\n{line}"
+def slot_text(reels, pulled: bool, line: str, payout: Optional[int] = None, mult: int = 0,
+              balance: int = 0) -> str:
+    """Plain message (no embed): reel row with dividers + lever, then the result line."""
+    text = f"### ┃ {reels[0]} ┃ {reels[1]} ┃ {reels[2]} ┃　{lever_emoji(pulled)}\n{line}"
     if payout is not None:
-        e.add_field(name="🎟️ Bet", value=f"{COIN} {fmt(bet)}")
-        e.add_field(name="💸 Payout", value=f"{COIN} {fmt(payout)}" + (f" • x{mult}" if mult else ""))
-        e.add_field(name="💰 Balance", value=f"{COIN} {fmt(balance)}")
-    e.set_footer(text=f"{FOOTER} • Slots")
-    return e
+        text += f"\n-# 💸 Payout {COIN} {fmt(payout)}" + (f" (x{mult})" if mult else "") + f"  •  💰 Balance {COIN} {fmt(balance)}"
+    return text
 
 
 @bot.hybrid_command(name="slot", aliases=["slots", "s"], description="Spin the slot machine")
@@ -664,15 +654,15 @@ async def slots(ctx, bet: str):
         def frame(stopped: int):
             return [cell(i, stopped) for i in range(3)]
 
-        spinning = f"**{name}** bet {COIN} **{fmt(amount)}**\n*The reels are spinning...*"
-        msg = await ctx.send(embed=slot_embed(ctx.author, frame(0), False, spinning))  # lever starts up
+        spinning = f"**{name}** bet {COIN} **{fmt(amount)}** • *spinning...*"
+        msg = await ctx.send(slot_text(frame(0), False, spinning))  # lever starts up
         if spin:
             stages = [(0, 1.0), (1, 1.0), (2, 1.0)]
         else:  # no animated emoji: flicker the reels, then stop them one by one
             stages = [(0, 0.7), (0, 0.7), (0, 0.7), (1, 0.7), (1, 0.7), (2, 0.7), (2, 0.7)]
         for stopped, delay in stages:
             await asyncio.sleep(delay)
-            await safe_edit(msg, embed=slot_embed(ctx.author, frame(stopped), True, spinning))
+            await safe_edit(msg, content=slot_text(frame(stopped), True, spinning))
         await asyncio.sleep(0.8)
 
         if payout > amount:
@@ -682,9 +672,8 @@ async def slots(ctx, bet: str):
         else:
             result, color = pick(LOSE_LINES, amount), RED
         final = f"**{name}** bet {COIN} **{fmt(amount)}** {result}"
-        await safe_edit(msg, embed=slot_embed(
-            ctx.author, [sym_emoji(r) for r in reels], True, final, color,  # lever stays down
-            amount, payout, mult, u["balance"]))
+        await safe_edit(msg, content=slot_text(
+            [sym_emoji(r) for r in reels], True, final, payout, mult, u["balance"]))  # lever stays down
     finally:
         game_end(uid, "slot")
 
@@ -720,7 +709,7 @@ def hand_value(cards) -> int:
 
 
 # ── Card renderer (Pillow): draws real playing cards as an image ──
-CARD_SCALE = 0.5  # make the cards smaller/bigger here (1.0 = old big size)
+CARD_SCALE = 0.35  # make the cards smaller/bigger here (1.0 = old big size)
 
 
 def u(v: float) -> int:
