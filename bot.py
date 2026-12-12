@@ -1,5 +1,7 @@
 import os
 import io
+import re
+import functools
 import math
 import json
 import time
@@ -86,6 +88,8 @@ class Store:
         u.setdefault("last_daily", 0)
         u.setdefault("streak", 0)
         u.setdefault("last_msg", 0)
+        u.setdefault("last_train", 0)
+        u.setdefault("last_hunt", 0)
         return u
 
 
@@ -103,6 +107,19 @@ def xp_needed(level: int) -> int:
 
 def level_reward(level: int) -> int:
     return 100 + level * 50
+
+
+def grant_xp(u: dict, amount: int):
+    """Add XP, handle level-ups and pay level rewards. Returns (old_level, reward_total)."""
+    u["xp"] += amount
+    old_level, reward_total = u["level"], 0
+    while u["xp"] >= xp_needed(u["level"]):
+        u["xp"] -= xp_needed(u["level"])
+        u["level"] += 1
+        reward = level_reward(u["level"])
+        u["balance"] += reward
+        reward_total += reward
+    return old_level, reward_total
 
 
 def parse_amount(text, balance: int) -> Optional[int]:
@@ -219,6 +236,20 @@ def is_owner_check():
             return True
         raise commands.NotOwner()
     return commands.check(pred)
+
+
+def multi(name: str, aliases=(), description: str = ""):
+    """Register one function under its main name AND under every short alias,
+    as a prefix command (asc <name>) and as a slash command (/<name>)."""
+    def deco(func):
+        for n in (name, *aliases):
+            @functools.wraps(func)
+            async def runner(*args, **kwargs):
+                return await func(*args, **kwargs)
+            runner.__commands_checks__ = list(getattr(func, "__commands_checks__", []))
+            bot.hybrid_command(name=n, description=description)(runner)
+        return func
+    return deco
 
 
 # ───────────────────────── ANIMATED EMOJIS ─────────────────────────
@@ -351,15 +382,7 @@ async def xp_listener(message: discord.Message):
     if now - u["last_msg"] < XP_COOLDOWN:
         return
     u["last_msg"] = now
-    u["xp"] += random.randint(15, 25)
-    old_level = u["level"]
-    reward_total = 0
-    while u["xp"] >= xp_needed(u["level"]):
-        u["xp"] -= xp_needed(u["level"])
-        u["level"] += 1
-        reward = level_reward(u["level"])
-        u["balance"] += reward
-        reward_total += reward
+    old_level, reward_total = grant_xp(u, random.randint(15, 25))
     store.touch()
     if u["level"] > old_level:
         try:
@@ -369,7 +392,7 @@ async def xp_listener(message: discord.Message):
 
 
 # ───────────────────────── ECONOMY COMMANDS ─────────────────────────
-@bot.hybrid_command(name="money", aliases=["bal", "balance", "cash"], description="Check your coin balance")
+@multi("money", ["bal", "balance", "cash"], "Check your coin balance")
 async def money(ctx, member: Optional[discord.Member] = None):
     member = member or ctx.author
     u = store.user(member.id)
@@ -387,7 +410,7 @@ async def money(ctx, member: Optional[discord.Member] = None):
     await ctx.send(embed=e)
 
 
-@bot.hybrid_command(name="daily", description="Claim your daily coins")
+@multi("daily", [], "Claim your daily coins")
 async def daily(ctx):
     u = store.user(ctx.author.id)
     now = time.time()
@@ -411,7 +434,7 @@ async def daily(ctx):
     await ctx.send(embed=e)
 
 
-@bot.hybrid_command(name="give", aliases=["pay", "send"], description="Send coins to another user")
+@multi("give", ["pay", "send"], "Send coins to another user")
 async def give(ctx, member: discord.Member, amount: str):
     if member.bot or member.id == ctx.author.id:
         return await fail(ctx, "❌ You can't send coins to yourself or to bots.")
@@ -433,7 +456,7 @@ async def give(ctx, member: discord.Member, amount: str):
     await ctx.send(embed=e)
 
 
-@bot.hybrid_command(name="level", aliases=["rank", "lvl"], description="Show your level and XP")
+@multi("level", ["rank", "lvl"], "Show your level and XP")
 async def level(ctx, member: Optional[discord.Member] = None):
     member = member or ctx.author
     u = store.user(member.id)
@@ -447,7 +470,7 @@ async def level(ctx, member: Optional[discord.Member] = None):
     await ctx.send(embed=e)
 
 
-@bot.hybrid_command(name="leaderboard", aliases=["lb", "top"], description="Richest users")
+@multi("leaderboard", ["lb", "top"], "Richest users")
 async def leaderboard(ctx):
     top = sorted(store.data["users"].items(), key=lambda kv: kv[1].get("balance", 0), reverse=True)[:10]
     medals = ["🥇", "🥈", "🥉"]
@@ -535,7 +558,7 @@ SIDES = {"h": "heads", "heads": "heads", "yazı": "heads", "t": "tails", "tails"
 COIN_FRAMES = ["🪙", "🌑", "🪙", "🌕"]  # fallback "spin" if no animated emoji is uploaded
 
 
-@bot.hybrid_command(name="cf", aliases=["coinflip"], description="Flip a coin and double your bet")
+@multi("cf", ["coinflip"], "Flip a coin and double your bet")
 async def coinflip(ctx, bet: str, side: str = "heads"):
     uid = ctx.author.id
     wait = game_gate(uid, "cf")
@@ -624,7 +647,7 @@ def slot_text(reels, pulled: bool, line: str, payout: Optional[int] = None, mult
     return text
 
 
-@bot.hybrid_command(name="slot", aliases=["slots", "s"], description="Spin the slot machine")
+@multi("slot", ["slots", "s"], "Spin the slot machine")
 async def slots(ctx, bet: str):
     uid = ctx.author.id
     wait = game_gate(uid, "slot")
@@ -807,7 +830,7 @@ async def bj_edit(msg, *args, **kw):
     await safe_edit(msg, embed=e, attachments=[f])
 
 
-@bot.hybrid_command(name="bj", aliases=["blackjack"], description="Play blackjack against the dealer")
+@multi("bj", ["blackjack"], "Play blackjack against the dealer")
 async def blackjack(ctx, bet: str):
     uid = ctx.author.id
     wait = game_gate(uid, "bj")
@@ -894,8 +917,627 @@ async def blackjack(ctx, bet: str):
         game_end(uid, "bj")
 
 
+# ───────────────────────── ARTHUR LEYWIN COMMANDS ─────────────────────────
+# Fan commands themed on Arthur Leywin (The Beginning After the End). All texts are original.
+ARTHUR_COLOR = 0x6C5CE7
+ARTHUR_FACTS = [
+    "Arthur is reborn into a new world as the son of Reynolds and Alice Leywin.",
+    "In his past life he was King Grey, a ruler who knew every battlefield but not a quiet family life.",
+    "Dicathen is the continent he grows up on, and he spends his new life protecting it.",
+    "His bond with Sylvie is one of the warmest parts of his story.",
+    "He grows up with a little sister, Ellie, who looks up to him.",
+]
+SYLVIE_LINES = [
+    "Sylvie curls up next to {u} and refuses to move. 🐉",
+    "Sylvie nudges {u}'s hand until they get head pats. 💙",
+    "Sylvie yawns and falls asleep on {u}'s lap. 😴",
+    "Sylvie tilts her head at {u} as if she understood everything. ✨",
+    "Sylvie lights up when {u} walks in and hurries over. 🌟",
+    "Sylvie keeps watch while {u} rests. 🛡️",
+]
+TRAIN_SCENES = [
+    "You practiced mana control in the forest until sunset.",
+    "You sparred with a training dummy until it fell apart.",
+    "You ran laps with a heavy pack, as Arthur would.",
+    "You meditated for hours and felt your mana settle.",
+    "You trained with Sylvie watching and cheering you on.",
+    "You worked on your footwork until every step was clean.",
+]
+TRAIN_COOLDOWN = 1800  # 30 minutes
+POWER_TIERS = [
+    (0, "Novice Mage", "🌱"),
+    (5, "Apprentice", "📘"),
+    (10, "Adept", "🔷"),
+    (20, "Elite", "⚔️"),
+    (35, "Lance", "🗡️"),
+    (50, "Asura", "🐉"),
+]
+
+
+def power_tier(lvl: int):
+    idx = max(i for i, t in enumerate(POWER_TIERS) if lvl >= t[0])
+    nxt = POWER_TIERS[idx + 1] if idx + 1 < len(POWER_TIERS) else None
+    return POWER_TIERS[idx], nxt
+
+
+@multi("arthur", ["leywin"], "Info card about Arthur Leywin")
+async def arthur(ctx):
+    e = discord.Embed(color=ARTHUR_COLOR, timestamp=discord.utils.utcnow())
+    e.set_author(name="Arthur Leywin", icon_url=bot.user.display_avatar.url)
+    e.set_thumbnail(url=bot.user.display_avatar.url)
+    e.description = (
+        "## 🗡️ Arthur Leywin\n"
+        "The reborn king of *The Beginning After the End*, starting over in a world of mana and magic."
+    )
+    e.add_field(name="🐉 Companion", value="Sylvie")
+    e.add_field(name="🏡 Family", value="Reynolds, Alice & Ellie")
+    e.add_field(name="🌍 Home", value="Dicathen")
+    e.add_field(name="📖 Did you know?", value=random.choice(ARTHUR_FACTS), inline=False)
+    e.set_footer(text=f"{FOOTER} • Try asc train, asc sylvie, asc power")
+    await ctx.send(embed=e)
+
+
+@multi("train", ["tr"], "Train like Arthur to earn coins and XP")
+async def train(ctx):
+    u = store.user(ctx.author.id)
+    now = time.time()
+    left = u["last_train"] + TRAIN_COOLDOWN - now
+    if left > 0:
+        m, sec = divmod(math.ceil(left), 60)
+        return await cooldown_reply(ctx, f"🗡️ You're still recovering. Train again in **{m}m {sec}s**.")
+    coins = random.randint(100, 400)
+    xp = random.randint(20, 50)
+    u["last_train"] = now
+    u["balance"] += coins
+    old_level, bonus = grant_xp(u, xp)
+    store.touch()
+    e = card(ctx.author, "Training complete", color=ARTHUR_COLOR, footer="Training")
+    e.description = f"## 🗡️ {random.choice(TRAIN_SCENES)}"
+    e.add_field(name="🪙 Earned", value=f"{COIN} **+{fmt(coins)}**")
+    e.add_field(name="✨ XP", value=f"**+{xp}**")
+    e.add_field(name="⏭️ Next training", value=f"<t:{int(now + TRAIN_COOLDOWN)}:R>")
+    await ctx.send(embed=e)
+    if u["level"] > old_level:
+        await ctx.send(embed=level_up_embed(ctx.author, old_level, u, bonus))
+
+
+@multi("sylvie", [], "Spend a moment with Sylvie")
+async def sylvie(ctx, member: Optional[discord.Member] = None):
+    member = member or ctx.author
+    e = discord.Embed(color=0x74B9FF, description=random.choice(SYLVIE_LINES).format(u=f"**{member.display_name}**"))
+    e.set_author(name="Sylvie", icon_url=bot.user.display_avatar.url)
+    await ctx.send(embed=e)
+
+
+@multi("power", ["pw"], "Show your mage rank (based on your level)")
+async def power(ctx, member: Optional[discord.Member] = None):
+    member = member or ctx.author
+    u = store.user(member.id)
+    (start, name, icon), nxt = power_tier(u["level"])
+    e = card(member, f"{member.display_name}'s Power", color=ARTHUR_COLOR, footer="Power")
+    e.description = f"## {icon} {name}"
+    e.add_field(name="🏅 Level", value=f"**{u['level']}**")
+    if nxt:
+        span = nxt[0] - start
+        e.add_field(name="🎯 Next rank", value=f"{nxt[2]} {nxt[1]} at Lv **{nxt[0]}**")
+        e.add_field(name="📊 Progress", value=f"{progress_bar(u['level'] - start, span)}  `{u['level'] - start}/{span}`", inline=False)
+    else:
+        e.add_field(name="🏆 Status", value="Top rank reached!")
+    await ctx.send(embed=e)
+
+
+# ── More Arthur Leywin fan commands (all texts are original) ──
+HUNT_COOLDOWN = 2700  # 45 minutes
+SPAR_COOLDOWN = 20
+SPAR_LAST: dict = {}
+HUNT_PLACES = ["the Beast Glades", "a misty mana forest", "an old ruined outpost", "a quiet mountain pass"]
+HUNT_WIN = [
+    "You tracked down a mana beast and brought back its core.",
+    "You cleared a nest of beasts and collected their drops.",
+    "You scouted ahead, found a hidden stash and carried it home.",
+]
+HUNT_SMALL = [
+    "The hunt was short, but you found a few things worth selling.",
+    "You only found small beasts, yet it was still a decent trip.",
+]
+HUNT_NONE = [
+    "The area was silent. Nothing showed up today.",
+    "You waited for hours, but the beasts stayed away.",
+]
+ADVICE_LINES = [
+    "Strength starts with knowing what you want to protect.",
+    "Rest is part of training. Even kings need sleep.",
+    "A fresh start is a gift. Use it better than the last one.",
+    "Don't fear a stronger opponent, study them.",
+    "Your family doesn't need a hero, only someone who comes home.",
+    "Small steps every day beat one giant leap once a year.",
+    "Control matters more than power. Anyone can be loud.",
+    "Trust your companions. Nobody wins alone.",
+]
+SPELLS = [
+    ("Flame Lance", "🔥"), ("Wind Slash", "🌪️"), ("Stone Spike", "🪨"), ("Water Whip", "🌊"),
+    ("Lightning Step", "⚡"), ("Mana Burst", "💥"), ("Frost Wall", "❄️"), ("Shadow Veil", "🌑"),
+]
+CHARACTERS = [  # (name, icon, faction, trait) — short summaries in my own words, checked against the TBATE wiki
+    # Dicathen
+    ("Arthur Leywin", "🗡️", "Dicathen", "The reborn King Grey: the strongest Lance, wielder of an aether core and head of the Leywin Clan, bonded to Sylvie, who calls him Papa."),
+    ("Sylvie", "🐉", "Dicathen", "Arthur's bonded companion and the daughter of Sylvia and Agrona, and granddaughter of Kezess and Myre. She calls Arthur Papa and protects him fiercely."),
+    ("Regis", "🐺", "Dicathen", "Arthur's sentient asuran weapon, a sarcastic wolf-like companion grown from Acclorite, with a personality blended from Arthur, Sylvie, Sylvia and Uto."),
+    ("Ellie Leywin", "🎀", "Dicathen", "Arthur's younger sister: playful, tomboyish and sharp-tongued, she idolizes him and fights with an enchanted bow."),
+    ("Reynolds Leywin", "🛡️", "Dicathen", "Arthur's father, a former adventurer: relaxed on the surface, wise and deeply caring underneath."),
+    ("Alice Leywin", "💐", "Dicathen", "Arthur's warm, motherly mother, worn thin by worry for her children as the war drags on."),
+    ("Tessia Eralith", "🌿", "Dicathen", "The elven princess and Arthur's childhood friend: lonely and shy at first, brighter with Arthur and bolder after awakening."),
+    ("Virion Eralith", "🏹", "Dicathen", "Tessia's grandfather and Arthur's first magic instructor: stoic-looking, but carefree, brash and kind-hearted."),
+    ("Varay Aurae", "❄️", "Dicathen • Lance", "The leader of the Lances, once counted as the strongest: the 'Ice Queen', dutiful, competitive and loyal."),
+    ("Bairon Wykes", "⚡", "Dicathen • Lance", "A somber, critical lightning Lance known as Thunderlord, blunt about his contempt."),
+    ("Alea Triscan", "🌱", "Dicathen • Lance", "A polite, friendly and encouraging elven Lance with sharp intuition."),
+    ("Aya Grephin", "🌫️", "Dicathen • Lance", "Codename Phantasm: an elven Lance with a deliberately alluring voice, the Lances' interrogation specialist, who hides in illusion and sound."),
+    ("Olfred Warend", "🪨", "Dicathen • Lance", "Codename Balrog: the oldest Lance, a strict and guarded dwarf with magma magic whose undying loyalty belongs to Rahdeas."),
+    ("Mica Earthborn", "⛏️", "Dicathen • Lance", "A childish-looking dwarf Lance: playful, chirpy and fond of talking about herself in the third person."),
+    # Alacrya
+    ("Agrona Vritra", "👁️", "Alacrya • High Sovereign", "A calm, intelligent and manipulative basilisk, fascinated by lesser beings and by aether."),
+    ("Cecilia, the Legacy", "🔮", "Alacrya", "Nico's former fiancée, cold as a child until he and Grey befriended her, reincarnated by Agrona into Tessia's body."),
+    ("Seris Vritra", "🕯️", "Alacrya • Scythe of Sehz-Clar", "Cold, elegant and stoic on the surface, but devoted to Alacrya's people and her own, and later a rebel against Agrona."),
+    ("Cadell Vritra", "🖤", "Alacrya • Scythe", "Agrona's loyal right hand, widely seen as the strongest Scythe, proud and without regard for lesser life."),
+    ("Dragoth Vritra", "🛡️", "Alacrya • Scythe of Vechor", "Cocky, laid-back and the most popular Scythe in Alacrya, quick to laugh and quick to fight."),
+    ("Melzri Vritra", "🗡️", "Alacrya • Scythe of Etril", "Moody and hot-headed with a cruel streak, yet devoted to the Scythes she sees as family."),
+    ("Viessa Vritra", "🌀", "Alacrya • Scythe of Truacia", "Composed and analytical, unreadable and ruthless in battle; she helped train Nico."),
+    ("Nico Sever", "🩸", "Alacrya • Scythe", "Arthur's best friend from his past life, now cold, cruel and quick to anger."),
+    ("Uto", "🌑", "Alacrya • Retainer", "Dragoth's retainer: a tall, lean sadist who enjoys watching his victims suffer."),
+    ("Caera Denoir", "🌙", "Alacrya • Highblood", "A Vritra-blooded noble and Soulfire swordswoman who becomes Arthur's closest companion in Alacrya."),
+    # Asuras
+    ("Kezess Indrath", "🐲", "Asura • Indrath Clan", "The benevolent-but-strict king of the asuras and ruler of Epheotus, who demands the utmost respect."),
+    ("Sylvia", "🐉", "Asura • Indrath Clan", "Sylvie's mother, Kezess and Myre's daughter and a mother figure to Arthur: kind, patient and warm, unlike the rest of her clan, who values every life."),
+    ("Myre", "💧", "Asura • Indrath Clan", "Kezess's queen: kind and helpful, a Vivum healer and a demanding trainer who mentored Arthur."),
+    ("Windsom", "🌬️", "Asura • Indrath Clan", "Cold, aloof and fanatically loyal to Kezess, with open contempt for the lesser races."),
+    ("Aldir", "🦅", "Asura • Thyestes Clan", "A calm, soft-spoken warrior who rarely uses violence, and who eventually rebels against Kezess out of conscience."),
+    ("Kordri", "🥋", "Asura • Thyestes Clan", "A stoic, calm and wise master of combat arts, and Arthur's second mentor."),
+    ("Mordain Asclepius", "🔥", "Asura • Asclepius Clan", "A calm, patient and polite phoenix prince, the opposite of Kezess."),
+    ("Wren Kain IV", "🛠️", "Asura • Kain Clan", "An eccentric, unorthodox artifact-maker who loves golems and sides with Aldir against Kezess."),
+]
+
+# How important each character is to the story, from 1 to 10 (10 = most important). Edit freely.
+# Normal users: the MORE important, the RARER the character (chance is proportional to 11 - importance).
+# The bot owner gets the opposite: chance is proportional to the importance itself (Arthur is the most likely).
+CHARACTER_IMPORTANCE = {
+    "Arthur Leywin": 10,
+    "Sylvie": 9,
+    "Regis": 8,
+    "Ellie Leywin": 7,
+    "Reynolds Leywin": 7,
+    "Alice Leywin": 7,
+    "Tessia Eralith": 8,
+    "Virion Eralith": 6,
+    "Varay Aurae": 6,
+    "Bairon Wykes": 5,
+    "Alea Triscan": 4,
+    "Aya Grephin": 4,
+    "Olfred Warend": 4,
+    "Mica Earthborn": 5,
+    "Agrona Vritra": 9,
+    "Cecilia, the Legacy": 7,
+    "Seris Vritra": 7,
+    "Cadell Vritra": 7,
+    "Dragoth Vritra": 5,
+    "Melzri Vritra": 5,
+    "Viessa Vritra": 5,
+    "Nico Sever": 8,
+    "Uto": 4,
+    "Caera Denoir": 7,
+    "Kezess Indrath": 8,
+    "Sylvia": 7,
+    "Myre": 5,
+    "Windsom": 6,
+    "Aldir": 6,
+    "Kordri": 6,
+    "Mordain Asclepius": 5,
+    "Wren Kain IV": 5,
+}
+
+
+def character_weights(owner_odds: bool):
+    return [CHARACTER_IMPORTANCE[c[0]] if owner_odds else 11 - CHARACTER_IMPORTANCE[c[0]] for c in CHARACTERS]
+
+
+def rarity_label(p: float) -> str:
+    if p < 0.02:
+        return "🌟 Legendary"
+    if p < 0.03:
+        return "💜 Epic"
+    if p < 0.04:
+        return "💙 Rare"
+    return "⚪ Common"
+
+# ════════════════ IMAGES (you fill these in) ════════════════
+# Put an image link between the quotes. Two kinds of links work:
+#   1) BEST: in your private image channel, right-click (or long-press) the message that holds the picture
+#      → "Copy Message Link". Upload the picture as a file, not as a pasted link. The bot reads the
+#      picture straight from that message, so it never expires. The bot needs access to that channel.
+#   2) Any normal direct image link (https://.../picture.png).
+# Leave "" to keep the default (the user's avatar on character cards, no picture on timeline eras).
+CHARACTER_IMAGES = {
+    # ── Dicathen ──
+    "Arthur Leywin": "https://discord.com/channels/1571544485182181500/1581318580484444311/1581323898635690005",  # 8
+    "Sylvie": "https://discord.com/channels/1571544485182181500/1581318580484444311/1581324417076564011",  # 9
+    "Regis": "https://discord.com/channels/1571544485182181500/1581318580484444311/1581398230804209804",  # added later
+    "Ellie Leywin": "https://discord.com/channels/1571544485182181500/1581318580484444311/1581324817917812779",  # 10
+    "Reynolds Leywin": "https://discord.com/channels/1571544485182181500/1581318580484444311/1581325340700188756",  # 11
+    "Alice Leywin": "https://discord.com/channels/1571544485182181500/1581318580484444311/1581325608011440249",  # 12
+    "Tessia Eralith": "https://discord.com/channels/1571544485182181500/1581318580484444311/1581325894444781818",  # 13
+    "Virion Eralith": "https://discord.com/channels/1571544485182181500/1581318580484444311/1581326216735101052",  # 14
+    "Varay Aurae": "https://discord.com/channels/1571544485182181500/1581318580484444311/1581326890109505738",  # 15
+    "Bairon Wykes": "https://discord.com/channels/1571544485182181500/1581318580484444311/1581327166719926364",  # 16
+    "Alea Triscan": "https://discord.com/channels/1571544485182181500/1581318580484444311/1581327339810455565",  # 17
+    "Aya Grephin": "https://discord.com/channels/1571544485182181500/1581318580484444311/1581327849292435456",  # 18
+    "Olfred Warend": "https://discord.com/channels/1571544485182181500/1581318580484444311/1581328254369792060",  # 19
+    "Mica Earthborn": "https://discord.com/channels/1571544485182181500/1581318580484444311/1581328331972808786",  # 20
+    # ── Alacrya ──
+    "Agrona Vritra": "https://discord.com/channels/1571544485182181500/1581318580484444311/1581328699658338507",  # 21
+    "Cecilia, the Legacy": "https://discord.com/channels/1571544485182181500/1581318580484444311/1581329884003700919",  # 22
+    "Seris Vritra": "https://discord.com/channels/1571544485182181500/1581318580484444311/1581330098546810917",  # 23
+    "Cadell Vritra": "https://discord.com/channels/1571544485182181500/1581318580484444311/1581330308392030238",  # 24
+    "Dragoth Vritra": "https://discord.com/channels/1571544485182181500/1581318580484444311/1581330615477993482",  # 25
+    "Melzri Vritra": "https://discord.com/channels/1571544485182181500/1581318580484444311/1581330831165620325",  # 26
+    "Viessa Vritra": "https://discord.com/channels/1571544485182181500/1581318580484444311/1581331201241776319",  # 27
+    "Nico Sever": "https://discord.com/channels/1571544485182181500/1581318580484444311/1581331493970645197",  # 28
+    "Uto": "https://discord.com/channels/1571544485182181500/1581318580484444311/1581331723751268524",  # 29
+    "Caera Denoir": "https://discord.com/channels/1571544485182181500/1581318580484444311/1581331984578388019",  # 30
+    # ── Asura ──
+    "Kezess Indrath": "https://discord.com/channels/1571544485182181500/1581318580484444311/1581332274278830322",  # 31
+    "Sylvia": "https://discord.com/channels/1571544485182181500/1581318580484444311/1581333192508710973",  # 32
+    "Myre": "https://discord.com/channels/1571544485182181500/1581318580484444311/1581332627321786478",  # 33
+    "Windsom": "https://discord.com/channels/1571544485182181500/1581318580484444311/1581333380920901883",  # 34
+    "Aldir": "https://discord.com/channels/1571544485182181500/1581318580484444311/1581333543370358934",  # 35
+    "Kordri": "https://discord.com/channels/1571544485182181500/1581318580484444311/1581333750057271426",  # 36
+    "Mordain Asclepius": "https://discord.com/channels/1571544485182181500/1581318580484444311/1581333997945094147",  # 37
+    "Wren Kain IV": "https://discord.com/channels/1571544485182181500/1581318580484444311/1581334202232606910",  # 38
+}
+# Timeline images are set inside ERAS below: look for the  "image": ""  line of each era.
+
+IMAGE_CACHE: dict = {}  # message link -> (picture url, time fetched)
+IMAGE_TTL = 12 * 3600   # Discord file links expire after about 24h, so refresh them regularly
+
+
+async def resolve_image(ref: Optional[str]) -> Optional[str]:
+    """Turn a message link or a direct link from the lists above into a picture URL (or None)."""
+    if not ref:
+        return None
+    m = re.match(r"https?://(?:\w+\.)?discord(?:app)?\.com/channels/(?:\d+|@me)/(\d+)/(\d+)", ref)
+    if not m:
+        return ref  # a normal image link
+    cached = IMAGE_CACHE.get(ref)
+    if cached and time.time() - cached[1] < IMAGE_TTL:
+        return cached[0]
+    try:
+        channel = bot.get_channel(int(m.group(1))) or await bot.fetch_channel(int(m.group(1)))
+        message = await channel.fetch_message(int(m.group(2)))
+        att = next((a for a in message.attachments if (a.content_type or "").startswith("image")), None)
+        if att:
+            IMAGE_CACHE[ref] = (att.url, time.time())
+            return att.url
+    except Exception as e:
+        print("Image fetch failed:", ref, e)
+    return None
+
+PAST_LIVES = [
+    "a retired royal tea taster", "a night-shift castle guard", "a travelling bard with no voice",
+    "a stray cat's personal assistant", "a blacksmith who only made spoons", "a very serious librarian",
+    "a farmer who talked to his crops", "a court jester nobody laughed at",
+]
+
+
+DUEL_ARENAS = ["the Beast Glades", "the Xyrus Academy arena", "a ruined Dicathen outpost", "an Asura courtyard in the clouds"]
+DUEL_OPENERS = [
+    "Mana crackles across the arena as both fighters size each other up.",
+    "The crowd falls silent. Two mages step forward.",
+    "Wind carries the scent of mana as the duel begins.",
+]
+DUEL_FINISHERS = [
+    "{w} reads the fight better and lands the final strike.",
+    "{w} breaks through the guard and ends it cleanly.",
+    "{w} keeps a cool head and wins the exchange.",
+]
+
+
+def duel_result(a: discord.Member, b: discord.Member) -> discord.Embed:
+    ua, ub = store.user(a.id), store.user(b.id)
+    sa = ua["level"] * 3 + random.randint(0, 60)
+    sb = ub["level"] * 3 + random.randint(0, 60)
+    arena = random.choice(DUEL_ARENAS)
+    if abs(sa - sb) <= 3:
+        verdict, color = "🤝 Neither mage yields. The duel ends in a draw, with mutual respect.", YELLOW
+    else:
+        winner = a if sa > sb else b
+        verdict = "🏆 " + random.choice(DUEL_FINISHERS).format(w=f"**{winner.display_name}**")
+        color = GREEN
+    e = card(a, "Mana duel", color=color, footer="Duel", thumb=False)
+    e.description = f"## ⚔️ {a.display_name}  vs  {b.display_name}\n📍 *{arena}*\n{random.choice(DUEL_OPENERS)}\n\n{verdict}"
+    e.add_field(name=f"{a.display_name} • {power_tier(ua['level'])[0][2]} {power_tier(ua['level'])[0][1]}", value=f"💥 **{sa}**")
+    e.add_field(name=f"{b.display_name} • {power_tier(ub['level'])[0][2]} {power_tier(ub['level'])[0][1]}", value=f"💥 **{sb}**")
+    return e
+
+
+class DuelRequestView(discord.ui.View):
+    def __init__(self, challenger: discord.Member, target: discord.Member):
+        super().__init__(timeout=45)
+        self.challenger, self.target, self.message = challenger, target, None
+
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        if interaction.user.id not in (self.target.id, self.challenger.id):
+            await interaction.response.send_message("This challenge is not for you.", ephemeral=True)
+            return False
+        return True
+
+    @discord.ui.button(label="Accept duel", emoji="⚔️", style=discord.ButtonStyle.success)
+    async def accept(self, interaction: discord.Interaction, button: discord.ui.Button):
+        if interaction.user.id != self.target.id:
+            return await interaction.response.send_message(
+                f"Only {self.target.display_name} can accept this challenge.", ephemeral=True)
+        self.stop()
+        await interaction.response.edit_message(content=None, embed=duel_result(self.challenger, self.target), view=None)
+
+    @discord.ui.button(label="Decline", emoji="🏳️", style=discord.ButtonStyle.secondary)
+    async def decline(self, interaction: discord.Interaction, button: discord.ui.Button):
+        if interaction.user.id != self.target.id:
+            return await interaction.response.send_message(
+                f"Only {self.target.display_name} can decline this challenge.", ephemeral=True)
+        self.stop()
+        e = notice(f"🏳️ **{self.target.display_name}** declined the challenge. Maybe next time.", YELLOW)
+        await interaction.response.edit_message(content=None, embed=e, view=None)
+
+    @discord.ui.button(label="Cancel", emoji="🚫", style=discord.ButtonStyle.danger)
+    async def cancel(self, interaction: discord.Interaction, button: discord.ui.Button):
+        if interaction.user.id != self.challenger.id:
+            return await interaction.response.send_message(
+                f"Only {self.challenger.display_name} can cancel this challenge.", ephemeral=True)
+        self.stop()
+        e = notice(f"🚫 **{self.challenger.display_name}** withdrew the challenge.", YELLOW)
+        await interaction.response.edit_message(content=None, embed=e, view=None)
+
+    async def on_timeout(self):
+        if self.message:
+            try:
+                await self.message.edit(content=None, embed=notice("⌛ The challenge expired without an answer.", YELLOW), view=None)
+            except discord.HTTPException:
+                pass
+
+
+@multi("spar", ["duel"], "Challenge a member to a mana duel (just for fun)")
+async def spar(ctx, member: discord.Member):
+    if member.bot or member.id == ctx.author.id:
+        return await fail(ctx, "❌ Pick another member to duel.")
+    left = SPAR_LAST.get(ctx.author.id, 0) + SPAR_COOLDOWN - time.time()
+    if left > 0:
+        return await cooldown_reply(ctx, f"⚔️ Catch your breath. Challenge again in **{math.ceil(left)}s**.")
+    SPAR_LAST[ctx.author.id] = time.time()
+    arena = random.choice(DUEL_ARENAS)
+    e = card(ctx.author, "Duel challenge", color=ARTHUR_COLOR, footer="Duel", thumb=False)
+    e.set_thumbnail(url=member.display_avatar.url)
+    e.description = (
+        f"## ⚔️ A challenge has been issued!\n"
+        f"**{ctx.author.display_name}** challenges **{member.display_name}** to a mana duel in *{arena}*.\n"
+        f"{member.mention}, do you accept? You have 45 seconds."
+    )
+    view = DuelRequestView(ctx.author, member)
+    view.message = await ctx.send(content=member.mention, embed=e, view=view)
+
+
+@multi("hunt", [], "Hunt mana beasts for coins and XP")
+async def hunt(ctx):
+    u = store.user(ctx.author.id)
+    now = time.time()
+    left = u["last_hunt"] + HUNT_COOLDOWN - now
+    if left > 0:
+        m, sec = divmod(math.ceil(left), 60)
+        return await cooldown_reply(ctx, f"🏹 The beasts are hiding. Hunt again in **{m}m {sec}s**.")
+    u["last_hunt"] = now
+    roll = random.random()
+    place = random.choice(HUNT_PLACES)
+    if roll < 0.55:
+        coins, xp, text, color = random.randint(250, 700), random.randint(25, 60), random.choice(HUNT_WIN), GREEN
+    elif roll < 0.85:
+        coins, xp, text, color = random.randint(80, 200), random.randint(10, 25), random.choice(HUNT_SMALL), YELLOW
+    else:
+        coins, xp, text, color = 0, 5, random.choice(HUNT_NONE), RED
+    u["balance"] += coins
+    old_level, bonus = grant_xp(u, xp)
+    store.touch()
+    e = card(ctx.author, f"Hunt in {place}", color=color, footer="Hunt")
+    e.description = f"## 🏹 {text}"
+    e.add_field(name="🪙 Earned", value=f"{COIN} **+{fmt(coins)}**")
+    e.add_field(name="✨ XP", value=f"**+{xp}**")
+    e.add_field(name="⏭️ Next hunt", value=f"<t:{int(now + HUNT_COOLDOWN)}:R>")
+    await ctx.send(embed=e)
+    if u["level"] > old_level:
+        await ctx.send(embed=level_up_embed(ctx.author, old_level, u, bonus))
+
+
+@multi("advice", ["wisdom"], "Get a piece of advice Arthur would give")
+async def advice(ctx):
+    e = discord.Embed(color=ARTHUR_COLOR, description=f"## 💭 {random.choice(ADVICE_LINES)}")
+    e.set_author(name="Arthur's advice", icon_url=bot.user.display_avatar.url)
+    e.set_footer(text=f"{FOOTER} • Fan-made words")
+    await ctx.send(embed=e)
+
+
+@multi("spell", ["cast"], "Cast a random spell")
+async def spell(ctx):
+    name, icon = random.choice(SPELLS)
+    dmg = random.randint(50, 300)
+    crit = random.random() < 0.15
+    if crit:
+        dmg *= 2
+    e = card(ctx.author, f"{ctx.author.display_name} casts a spell", color=0xE17055 if crit else ARTHUR_COLOR, footer="Spell")
+    e.description = f"## {icon} {name}" + ("\n💥 **Critical hit!**" if crit else "")
+    e.add_field(name="Damage", value=f"**{fmt(dmg)}**")
+    await ctx.send(embed=e)
+
+
+@multi("character", ["who"], "Find out which character you are")
+async def character(ctx, member: Optional[discord.Member] = None):
+    member = member or ctx.author
+    is_owner = member.id == OWNER_ID or await bot.is_owner(member)
+    weights = character_weights(owner_odds=is_owner)
+    # normal users: a fixed result per person; the owner: a fresh roll every time with reversed odds
+    rng = random if is_owner else random.Random(member.id)
+    pick_i = rng.choices(range(len(CHARACTERS)), weights=weights)[0]
+    name, icon, faction, trait = CHARACTERS[pick_i]
+    chance = weights[pick_i] / sum(weights)
+    e = card(member, f"{member.display_name} is...", color=ARTHUR_COLOR, footer="Character")
+    e.description = f"## {icon} {name}\n**{faction}** • {trait}"
+    e.add_field(name="👑 Owner odds" if is_owner else "🎲 Chance", value=f"{chance:.1%} • {rarity_label(chance)}")
+    e.set_footer(text=f"{FOOTER} • Character • Fan-made summary")
+    img = await resolve_image(CHARACTER_IMAGES.get(name))
+    if img:
+        e.set_thumbnail(url=img)  # character picture instead of the avatar
+    await ctx.send(embed=e)
+
+
+@multi("reborn", [], "See your past life and your new rank")
+async def reborn(ctx, member: Optional[discord.Member] = None):
+    member = member or ctx.author
+    past = random.Random(member.id * 7 + 1).choice(PAST_LIVES)
+    (_, tier, icon), _ = power_tier(store.user(member.id)["level"])
+    e = card(member, f"{member.display_name}'s second life", color=ARTHUR_COLOR, footer="Reborn")
+    e.description = f"## ✨ Reborn!\nIn your past life you were **{past}**.\nNow you are {icon} **{tier}**."
+    await ctx.send(embed=e)
+
+
+# ── Arthur's life timeline (fan summary, written in my own words) ──
+ERAS = [
+    {
+        "name": "Before the isekai", "icon": "👑", "color": 0x95A5A6,
+        "image": "https://discord.com/channels/1571544485182181500/1581318580484444311/1581320299738177537",  # ← ERA 1/7: Before the isekai  (paste its image link between the quotes)
+        "text": "Before everything, he lived as **King Grey**, a ruler who won through skill and discipline. "
+                "He had power and respect, but never the simple warmth of a real family.",
+        "people": "Few close ones, mostly rivals and allies", "mood": "Strong, but lonely",
+    },
+    {
+        "name": "Reborn", "icon": "🌱", "color": 0x2ECC71,
+        "image": "https://discord.com/channels/1571544485182181500/1581318580484444311/1581320938480476353",  # ← ERA 2/7: Reborn  (paste its image link between the quotes)
+        "text": "He opens his eyes in a new world as **Arthur Leywin**, son of Reynolds and Alice, "
+                "with his old memories intact. This time he wants to live differently and protect the people he loves.",
+        "people": "Reynolds, Alice", "mood": "Grateful and determined",
+    },
+    {
+        "name": "Note", "icon": "🎭", "color": 0x27AE60,
+        "image": "https://discord.com/channels/1571544485182181500/1581318580484444311/1581321668389765120",  # ← ERA 3/7: Note  (paste its image link between the quotes)
+        "text": "He is known to the Xyrus Adventurers' Guild by the alias **Note**. "
+                "He takes on jobs, keeps growing stronger and learns how big and dangerous the world of Dicathen really is, with Sylvie at his side.",
+        "people": "Sylvie", "mood": "Careful and quietly ambitious",
+    },
+    {
+        "name": "Academy days", "icon": "🎓", "color": 0x3498DB,
+        "image": "https://discord.com/channels/1571544485182181500/1581318580484444311/1581322187615510530",  # ← ERA 4/7: Academy days  (paste its image link between the quotes)
+        "text": "At the academy he meets new friends and rivals, tests his skills against talented mages "
+                "and starts to stand out far beyond his age.",
+        "people": "Tessia and his classmates", "mood": "Focused and hopeful",
+    },
+    {
+        "name": "The Lance", "icon": "🗡️", "color": 0xF1C40F,
+        "image": "https://discord.com/channels/1571544485182181500/1581318580484444311/1581322600355856426",  # ← ERA 5/7: The Lance  (paste its image link between the quotes)
+        "text": "He becomes a **Lance** under the code name **Godspell**, a defender of Dicathen who still relies on his mana core, "
+                "and carries the weight of a war that keeps growing.",
+        "people": "The other Lances, Sylvie, Tessia", "mood": "Powerful, but burdened",
+    },
+    {
+        "name": "After Sylvie's sacrifice", "icon": "💔", "color": 0x6C3483, "spoiler": True,
+        "image": "https://discord.com/channels/1571544485182181500/1581318580484444311/1581322929726033920",  # ← ERA 6/7: After Sylvie's sacrifice  (paste its image link between the quotes)
+        "text": "Sylvie gives up her physical body to save him during the fight with Cadell and Nico's reincarnation. "
+                "His mana core is left shattered and his body is now part-asura. "
+                "In the **Relictombs**, guided by Sylvia's message, he forges an **aether core** from the fragments of his broken mana core, "
+                "something even the Indrath asuras had failed to do. Clear-headed and resolved, he vows never to lose anyone again.",
+        "people": "Regis, Sylvie (in her stone), Sylvia's message", "mood": "Clear-headed and resolved",
+    },
+    {
+        "name": "Asura of the Leywin Clan", "icon": "🌌", "color": 0x1ABC9C, "spoiler": True,
+        "image": "https://discord.com/channels/1571544485182181500/1581318580484444311/1581323487883174006",  # ← ERA 7/7: Asura of the Leywin Clan  (paste its image link between the quotes)
+        "text": "After mastering Fate, he is named an **asura** by the Council of the Great Eight, "
+                "the first of an entirely new race, the **archons**. The **Leywin Clan** joins the Great Eight with Arthur as its head.",
+        "people": "Sylvie, Regis and his family", "mood": "Powerful and at peace with his path",
+    },
+]
+
+
+def era_embed(i: int, image_url: Optional[str] = None) -> discord.Embed:
+    era = ERAS[i]
+    e = discord.Embed(title=f"{era['icon']} {era['name']}", color=era["color"])
+    spoil = era.get("spoiler")
+    e.description = f"||{era['text']}||" if spoil else era["text"]
+    e.add_field(name="👥 Key people", value=f"||{era['people']}||" if spoil else era["people"])
+    e.add_field(name="💭 Mood", value=f"||{era['mood']}||" if spoil else era["mood"])
+    note = "⚠️ Spoiler: tap the black bars to reveal • " if spoil else ""
+    e.set_footer(text=f"{note}Era {i + 1}/{len(ERAS)} • Fan summary")
+    e.set_author(name="Arthur Leywin • Timeline", icon_url=bot.user.display_avatar.url)
+    if image_url:
+        e.set_image(url=image_url)
+    return e
+
+
+async def era_embed_async(i: int) -> discord.Embed:
+    return era_embed(i, await resolve_image(ERAS[i].get("image")))
+
+
+class TimelineView(discord.ui.View):
+    def __init__(self, author_id: int):
+        super().__init__(timeout=180)
+        self.author_id, self.i, self.message = author_id, 0, None
+        self.refresh()
+
+    def refresh(self):
+        self.clear_items()
+        sel = discord.ui.Select(
+            placeholder="📜 Choose an era",
+            options=[discord.SelectOption(label=e["name"], value=str(k), emoji=e["icon"], default=k == self.i)
+                     for k, e in enumerate(ERAS)],
+            row=0,
+        )
+        sel.callback = self.on_select
+        prev = discord.ui.Button(emoji="◀️", style=discord.ButtonStyle.secondary, disabled=self.i == 0, row=1)
+        nxt = discord.ui.Button(emoji="▶️", style=discord.ButtonStyle.secondary,
+                                disabled=self.i == len(ERAS) - 1, row=1)
+        prev.callback, nxt.callback = self.on_prev, self.on_next
+        for item in (sel, prev, nxt):
+            self.add_item(item)
+
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        if interaction.user.id != self.author_id:
+            await interaction.response.send_message("Run `/timeline` yourself to use this menu.", ephemeral=True)
+            return False
+        return True
+
+    async def _show(self, interaction: discord.Interaction):
+        self.refresh()
+        await interaction.response.edit_message(embed=await era_embed_async(self.i), view=self)
+
+    async def on_select(self, interaction: discord.Interaction):
+        self.i = int(interaction.data["values"][0])
+        await self._show(interaction)
+
+    async def on_prev(self, interaction: discord.Interaction):
+        self.i = max(0, self.i - 1)
+        await self._show(interaction)
+
+    async def on_next(self, interaction: discord.Interaction):
+        self.i = min(len(ERAS) - 1, self.i + 1)
+        await self._show(interaction)
+
+    async def on_timeout(self):
+        if self.message:
+            try:
+                await self.message.edit(view=None)
+            except discord.HTTPException:
+                pass
+
+
+@multi("timeline", ["eras", "life"], "Arthur Leywin's life, era by era")
+async def timeline(ctx):
+    view = TimelineView(ctx.author.id)
+    view.message = await ctx.send(embed=await era_embed_async(0), view=view)
+
+
 # ───────────────────────── OWNER COMMANDS ─────────────────────────
-@bot.hybrid_command(name="addmoney", aliases=["addcoins"], description="(Owner) Add coins to a user")
+@multi("addmoney", ["addcoins"], "(Owner) Add coins to a user")
 @is_owner_check()
 async def addmoney(ctx, member: discord.Member, amount: int):
     if amount <= 0:
@@ -908,7 +1550,7 @@ async def addmoney(ctx, member: discord.Member, amount: int):
     await ctx.send(embed=e)
 
 
-@bot.hybrid_command(name="removemoney", aliases=["removecoins"], description="(Owner) Remove coins from a user")
+@multi("removemoney", ["removecoins"], "(Owner) Remove coins from a user")
 @is_owner_check()
 async def removemoney(ctx, member: discord.Member, amount: int):
     if amount <= 0:
@@ -921,7 +1563,7 @@ async def removemoney(ctx, member: discord.Member, amount: int):
     await ctx.send(embed=e)
 
 
-@bot.hybrid_command(name="setmoney", description="(Owner) Set a user's balance")
+@multi("setmoney", [], "(Owner) Set a user's balance")
 @is_owner_check()
 async def setmoney(ctx, member: discord.Member, amount: int):
     if amount < 0:
@@ -951,7 +1593,7 @@ def mod_card(member, title, desc, color):
     return e
 
 
-@bot.hybrid_command(name="kick", description="Kick a member")
+@multi("kick", [], "Kick a member")
 @commands.guild_only()
 @commands.has_permissions(kick_members=True)
 @commands.bot_has_permissions(kick_members=True)
@@ -963,7 +1605,7 @@ async def kick(ctx, member: discord.Member, *, reason: str = "No reason provided
     await ctx.send(embed=mod_card(member, "Member kicked", f"👢 **{member}** was kicked.\n**Reason:** {reason}", YELLOW))
 
 
-@bot.hybrid_command(name="ban", description="Ban a member")
+@multi("ban", [], "Ban a member")
 @commands.guild_only()
 @commands.has_permissions(ban_members=True)
 @commands.bot_has_permissions(ban_members=True)
@@ -975,7 +1617,7 @@ async def ban(ctx, member: discord.Member, *, reason: str = "No reason provided"
     await ctx.send(embed=mod_card(member, "Member banned", f"🔨 **{member}** was banned.\n**Reason:** {reason}", RED))
 
 
-@bot.hybrid_command(name="unban", description="Unban a user by ID")
+@multi("unban", [], "Unban a user by ID")
 @commands.guild_only()
 @commands.has_permissions(ban_members=True)
 @commands.bot_has_permissions(ban_members=True)
@@ -987,30 +1629,30 @@ async def unban(ctx, user: discord.User):
     await ctx.send(embed=notice(f"✅ **{user}** was unbanned.", GREEN))
 
 
-@bot.hybrid_command(name="timeout", aliases=["mute"], description="Timeout a member (minutes)")
+@multi("mute", [], "Mute (timeout) a member for some minutes")
 @commands.guild_only()
 @commands.has_permissions(moderate_members=True)
 @commands.bot_has_permissions(moderate_members=True)
-async def timeout(ctx, member: discord.Member, minutes: int, *, reason: str = "No reason provided"):
+async def mute_cmd(ctx, member: discord.Member, minutes: int, *, reason: str = "No reason provided"):
     err = can_act(ctx, member)
     if err:
         return await fail(ctx, err)
     if not 1 <= minutes <= 40320:
         return await fail(ctx, "❌ Minutes must be between 1 and 40320 (28 days).")
     await member.timeout(datetime.timedelta(minutes=minutes), reason=f"{ctx.author}: {reason}")
-    await ctx.send(embed=mod_card(member, "Member timed out", f"🔇 {member.mention} for **{minutes}** minute(s).\n**Reason:** {reason}", YELLOW))
+    await ctx.send(embed=mod_card(member, "Member muted", f"🔇 {member.mention} for **{minutes}** minute(s).\n**Reason:** {reason}", YELLOW))
 
 
-@bot.hybrid_command(name="untimeout", aliases=["unmute"], description="Remove a member's timeout")
+@multi("unmute", [], "Unmute a member")
 @commands.guild_only()
 @commands.has_permissions(moderate_members=True)
 @commands.bot_has_permissions(moderate_members=True)
-async def untimeout(ctx, member: discord.Member):
+async def unmute_cmd(ctx, member: discord.Member):
     await member.timeout(None)
-    await ctx.send(embed=mod_card(member, "Timeout removed", f"🔊 {member.mention} can talk again.", GREEN))
+    await ctx.send(embed=mod_card(member, "Member unmuted", f"🔊 {member.mention} can talk again.", GREEN))
 
 
-@bot.hybrid_command(name="purge", aliases=["clear"], description="Delete recent messages (1-100)")
+@multi("purge", ["clear"], "Delete recent messages (1-100)")
 @commands.guild_only()
 @commands.has_permissions(manage_messages=True)
 @commands.bot_has_permissions(manage_messages=True)
@@ -1024,7 +1666,7 @@ async def purge(ctx, amount: int):
     await ctx.send(f"🧹 Deleted **{max(count, 0)}** message(s).", ephemeral=True, delete_after=5)
 
 
-@bot.hybrid_command(name="warn", description="Warn a member")
+@multi("warn", [], "Warn a member")
 @commands.guild_only()
 @commands.has_permissions(moderate_members=True)
 async def warn(ctx, member: discord.Member, *, reason: str = "No reason provided"):
@@ -1037,7 +1679,7 @@ async def warn(ctx, member: discord.Member, *, reason: str = "No reason provided
     await ctx.send(embed=mod_card(member, "Member warned", f"⚠️ {member.mention} now has **{len(warns)}** warning(s).\n**Reason:** {reason}", YELLOW))
 
 
-@bot.hybrid_command(name="warnings", aliases=["warns"], description="Show a member's warnings")
+@multi("warnings", ["warns"], "Show a member's warnings")
 @commands.guild_only()
 @commands.has_permissions(moderate_members=True)
 async def warnings(ctx, member: discord.Member):
@@ -1048,7 +1690,7 @@ async def warnings(ctx, member: discord.Member):
     await ctx.send(embed=mod_card(member, f"Warnings for {member.display_name}", "\n".join(lines), YELLOW))
 
 
-@bot.hybrid_command(name="clearwarns", description="Clear all warnings of a member")
+@multi("clearwarns", [], "Clear all warnings of a member")
 @commands.guild_only()
 @commands.has_permissions(moderate_members=True)
 async def clearwarns(ctx, member: discord.Member):
@@ -1057,7 +1699,7 @@ async def clearwarns(ctx, member: discord.Member):
     await ctx.send(embed=mod_card(member, "Warnings cleared", f"🧼 All warnings of {member.mention} were removed.", GREEN))
 
 
-@bot.hybrid_command(name="slowmode", description="Set channel slowmode in seconds (0 = off)")
+@multi("slowmode", [], "Set channel slowmode in seconds (0 = off)")
 @commands.guild_only()
 @commands.has_permissions(manage_channels=True)
 @commands.bot_has_permissions(manage_channels=True)
@@ -1068,7 +1710,7 @@ async def slowmode(ctx, seconds: int):
     await ctx.send(embed=notice(f"🐢 Slowmode set to **{seconds}s**." if seconds else "🐇 Slowmode disabled.", GREEN))
 
 
-@bot.hybrid_command(name="lock", description="Lock this channel for @everyone")
+@multi("lock", [], "Lock this channel for @everyone")
 @commands.guild_only()
 @commands.has_permissions(manage_channels=True)
 @commands.bot_has_permissions(manage_channels=True)
@@ -1077,7 +1719,7 @@ async def lock(ctx):
     await ctx.send(embed=notice("🔒 Channel locked.", YELLOW))
 
 
-@bot.hybrid_command(name="unlock", description="Unlock this channel for @everyone")
+@multi("unlock", [], "Unlock this channel for @everyone")
 @commands.guild_only()
 @commands.has_permissions(manage_channels=True)
 @commands.bot_has_permissions(manage_channels=True)
@@ -1091,43 +1733,66 @@ HELP = {
     "economy": {
         "emoji": "💰", "en": "Economy", "tr": "Ekonomi",
         "cmds": [
-            ("money [user]", "Check your wallet", "Cüzdanını gösterir"),
-            ("daily", "Claim your daily coins (once per 24h, capped)", "Günlük coinini al (24 saatte bir, sınırlı)"),
-            ("give <user> <amount>", "Send coins to another user", "Başka bir kullanıcıya coin gönder"),
-            ("level [user]", "Show level and XP progress", "Seviye ve XP durumunu gösterir"),
-            ("leaderboard", "Top 10 richest users", "En zengin 10 kullanıcı"),
+            ("money [user]", "Check your wallet", "Cüzdanını gösterir", ["bal", "balance", "cash"]),
+            ("daily", "Claim your daily coins (700-2,500, once per 24h)", "Günlük coinini al (700-2.500, 24 saatte bir)", []),
+            ("give <user> <amount>", "Send coins to another user", "Başka bir kullanıcıya coin gönder", ["pay", "send"]),
+            ("level [user]", "Show level and XP progress", "Seviye ve XP durumunu gösterir", ["rank", "lvl"]),
+            ("leaderboard", "Top 10 richest users", "En zengin 10 kullanıcı", ["lb", "top"]),
         ],
     },
     "games": {
         "emoji": "🎮", "en": "Games", "tr": "Oyunlar",
         "cmds": [
-            ("cf <bet> [h/t]", "Flip a coin, double your bet", "Yazı tura at, bahsini ikiye katla"),
-            ("slot <bet>", "Spin the slot machine", "Slot makinesini çevir"),
-            ("bj <bet>", "Blackjack: react 👊 to hit, 🛑 to stand", "Blackjack: 👊 kart çek, 🛑 dur"),
+            ("cf <bet> [h/t]", "Flip a coin, double your bet", "Yazı tura at, bahsini ikiye katla", ["coinflip"]),
+            ("slot <bet>", "Spin the slot machine", "Slot makinesini çevir", ["slots", "s"]),
+            ("bj <bet>", "Blackjack: react 👊 to hit, 🛑 to stand", "Blackjack: 👊 kart çek, 🛑 dur", ["blackjack"]),
+        ],
+    },
+    "arthur": {
+        "emoji": "🗡️", "en": "Arthur Leywin", "tr": "Arthur Leywin",
+        "cmds": [
+            ("arthur", "Info card about Arthur Leywin", "Arthur Leywin hakkında bilgi kartı", ["leywin"]),
+            ("train", "Train like Arthur: coins + XP (every 30 min)", "Arthur gibi antrenman yap: coin + XP (30 dakikada bir)", ["tr"]),
+            ("sylvie [user]", "Spend a moment with Sylvie", "Sylvie ile biraz vakit geçir", []),
+            ("power [user]", "Show your mage rank (from your level)", "Büyücü rütbeni gösterir (seviyene göre)", ["pw"]),
+            ("timeline", "Arthur's life, era by era (use the menu or ◀ ▶)", "Arthur'un hayatı, dönem dönem (menü veya ◀ ▶)", ["eras", "life"]),
+            ("hunt", "Hunt mana beasts: coins + XP (every 45 min)", "Mana canavarı avla: coin + XP (45 dakikada bir)", []),
+            ("spar <user>", "Challenge a member to a mana duel (they must accept)", "Bir üyeye mana düellosu teklif et (kabul etmeli)", ["duel"]),
+            ("spell", "Cast a random spell", "Rastgele bir büyü yap", ["cast"]),
+            ("advice", "Advice Arthur would give", "Arthur'un vereceği bir tavsiye", ["wisdom"]),
+            ("character [user]", "Which character are you? (story-important ones are rarer)", "Hangi karaktersin? (hikayede önemli olanlar daha nadir)", ["who"]),
+            ("reborn [user]", "Your past life and new rank", "Geçmiş hayatın ve yeni rütben", []),
         ],
     },
     "moderation": {
         "emoji": "🛡️", "en": "Moderation", "tr": "Moderasyon",
         "cmds": [
-            ("kick <user> [reason]", "Kick a member", "Üyeyi sunucudan atar"),
-            ("ban <user> [reason]", "Ban a member", "Üyeyi yasaklar"),
-            ("unban <user id>", "Unban a user", "Yasağı kaldırır"),
-            ("timeout <user> <minutes>", "Timeout a member", "Üyeyi susturur"),
-            ("untimeout <user>", "Remove a timeout", "Susturmayı kaldırır"),
-            ("purge <1-100>", "Delete recent messages", "Son mesajları siler"),
-            ("warn <user> [reason]", "Warn a member", "Üyeyi uyarır"),
-            ("warnings <user>", "Show a member's warnings", "Üyenin uyarılarını gösterir"),
-            ("clearwarns <user>", "Clear a member's warnings", "Üyenin uyarılarını temizler"),
-            ("slowmode <seconds>", "Set channel slowmode", "Kanal yavaş modunu ayarlar"),
-            ("lock / unlock", "Lock or unlock the channel", "Kanalı kilitler / açar"),
+            ("kick <user> [reason]", "Kick a member", "Üyeyi sunucudan atar", []),
+            ("ban <user> [reason]", "Ban a member", "Üyeyi yasaklar", []),
+            ("unban <user id>", "Unban a user", "Yasağı kaldırır", []),
+            ("mute <user> <minutes> [reason]", "Mute a member", "Üyeyi susturur", []),
+            ("unmute <user>", "Unmute a member", "Susturmayı kaldırır", []),
+            ("purge <1-100>", "Delete recent messages", "Son mesajları siler", ["clear"]),
+            ("warn <user> [reason]", "Warn a member", "Üyeyi uyarır", []),
+            ("warnings <user>", "Show a member's warnings", "Üyenin uyarılarını gösterir", ["warns"]),
+            ("clearwarns <user>", "Clear a member's warnings", "Üyenin uyarılarını temizler", []),
+            ("slowmode <seconds>", "Set channel slowmode", "Kanal yavaş modunu ayarlar", []),
+            ("lock", "Lock the channel", "Kanalı kilitler", []),
+            ("unlock", "Unlock the channel", "Kanalın kilidini açar", []),
+        ],
+    },
+    "utility": {
+        "emoji": "📚", "en": "Utility", "tr": "Genel",
+        "cmds": [
+            ("help", "Show this menu", "Bu menüyü gösterir", ["commands"]),
         ],
     },
     "owner": {
         "emoji": "👑", "en": "Owner", "tr": "Sahip",
         "cmds": [
-            ("addmoney <user> <amount>", "Add any amount of coins", "İstediğin miktarda coin ekler"),
-            ("removemoney <user> <amount>", "Remove coins", "Coin siler"),
-            ("setmoney <user> <amount>", "Set a user's balance", "Kullanıcının bakiyesini ayarlar"),
+            ("addmoney <user> <amount>", "Add any amount of coins", "İstediğin miktarda coin ekler", ["addcoins"]),
+            ("removemoney <user> <amount>", "Remove coins", "Coin siler", ["removecoins"]),
+            ("setmoney <user> <amount>", "Set a user's balance", "Kullanıcının bakiyesini ayarlar", []),
         ],
     },
 }
@@ -1202,9 +1867,14 @@ class HelpView(discord.ui.View):
         else:
             data = HELP[self.cat]
             e = embed(f"{data['emoji']} {data[self.lang]}")
-            e.description = "\n".join(
-                f"**`asc {c[0]}`**\n└ {c[1] if en else c[2]}" for c in data["cmds"]
-            )
+            short_label = "Short" if en else "Kısa"
+            lines = []
+            for usage, desc_en, desc_tr, aliases in data["cmds"]:
+                line = f"**`asc {usage}`**\n└ {desc_en if en else desc_tr}"
+                if aliases:
+                    line += f"\n└ ⚡ {short_label}: " + " • ".join(f"`{a}`" for a in aliases)
+                lines.append(line)
+            e.description = "\n".join(lines)
         e.set_footer(text="asc <command> • /<command>")
         return e
 
@@ -1232,7 +1902,7 @@ class HelpView(discord.ui.View):
                 pass
 
 
-@bot.hybrid_command(name="help", aliases=["commands"], description="Show the command list (English / Türkçe)")
+@multi("help", ["commands"], "Show the command list (English / Türkçe)")
 async def help_cmd(ctx):
     owner = ctx.author.id == OWNER_ID or await bot.is_owner(ctx.author)
     view = HelpView(ctx.author.id, owner)
