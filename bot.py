@@ -47,35 +47,7 @@ def home():
 
 
 def run_web():
-    port = int(os.getenv("PORT", 8080))
-    try:
-        from gunicorn.app.base import BaseApplication
-
-        class StandaloneApplication(BaseApplication):
-            def __init__(self, flask_app, options=None):
-                self.options = options or {}
-                self.application = flask_app
-                super().__init__()
-
-            def load_config(self):
-                for key, value in self.options.items():
-                    if key in self.cfg.settings and value is not None:
-                        self.cfg.set(key.lower(), value)
-
-            def load(self):
-                return self.application
-
-        StandaloneApplication(
-            app,
-            {
-                "bind": f"0.0.0.0:{port}",
-                "workers": 1,
-                "threads": 2,
-                "loglevel": "warning",
-            },
-        ).run()
-    except ImportError:
-        app.run(host="0.0.0.0", port=port, use_reloader=False)
+    app.run(host="0.0.0.0", port=int(os.getenv("PORT", 8080)))
 
 
 threading.Thread(target=run_web, daemon=True).start()
@@ -281,6 +253,8 @@ def multi(name: str, aliases=(), description: str = ""):
 
 
 # ───────────────────────── ANIMATED EMOJIS ─────────────────────────
+# Upload animated GIFs in the Developer Portal → your app → "Emojis" tab,
+# name them  slot_spin  and  coin_spin . The bot finds them automatically.
 APP_EMOJIS: dict = {}
 APP_EMOJI_URLS: dict = {}
 
@@ -354,7 +328,7 @@ async def push_backup():
     if not ch:
         return
     payload = json.dumps(store.data, indent=2).encode("utf-8")
-    stamp = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+    stamp = datetime.datetime.utcnow().strftime("%Y-%m-%d %H:%M UTC")
     await ch.send(
         content=f"💾 Backup • {stamp} • {len(store.data['users'])} users",
         file=discord.File(io.BytesIO(payload), filename="economy_backup.json"),
@@ -547,10 +521,11 @@ async def safe_edit(msg, **kw):
         pass
 
 
-GAME_COOLDOWN = 10
-BUSY: dict = {}
-GAME_EST = {"slot": 6, "cf": 5}
-LAST_GAME: dict = {}
+# ── Game guard: per-game cooldown (cf, slot and bj each have their own timer) ──
+GAME_COOLDOWN = 10  # seconds a user must wait after a game ends, separately for each game
+BUSY: dict = {}   # {(user_id, game): start time}
+GAME_EST = {"slot": 6, "cf": 5}  # rough animation length in seconds (bj has no fixed length)
+LAST_GAME: dict = {}  # {(user_id, game): timestamp}
 
 
 def game_gate(uid: int, game: str) -> Optional[str]:
@@ -569,6 +544,7 @@ def game_gate(uid: int, game: str) -> Optional[str]:
 
 
 async def cooldown_reply(ctx, text: str):
+    """Cooldown warning with the remaining seconds; it deletes itself after 6 seconds."""
     await ctx.send(embed=notice(text, RED), delete_after=6)
 
 
@@ -577,8 +553,9 @@ def game_end(uid: int, game: str):
     LAST_GAME[(uid, game)] = time.time()
 
 
+# ── Coinflip  →  asc cf <bet> [h/t] ──
 SIDES = {"h": "heads", "heads": "heads", "yazı": "heads", "t": "tails", "tails": "tails", "tura": "tails"}
-COIN_FRAMES = ["🪙", "🌑", "🪙", "🌕"]
+COIN_FRAMES = ["🪙", "🌑", "🪙", "🌕"]  # fallback "spin" if no animated emoji is uploaded
 
 
 @multi("cf", ["coinflip"], "Flip a coin and double your bet")
@@ -599,7 +576,7 @@ async def coinflip(ctx, bet: str, side: str = "heads"):
         u = store.user(uid)
         u["balance"] -= amount
         result = random.choice(["heads", "tails"])
-        if result == side:
+        if result == side:  # settle first, animate after (a crash can never eat the bet)
             u["balance"] += amount * 2
             tail = f"**{result}!** " + pick(WIN_LINES, amount * 2)
         else:
@@ -622,10 +599,14 @@ async def coinflip(ctx, bet: str, side: str = "heads"):
         game_end(uid, "cf")
 
 
+# ── Slots  →  asc slot <bet> ──
+# (symbol, multiplier, chance %)  → total return = 90%
 SLOT_PAYOUTS = [("🍆", 1, 20.0), ("💖", 2, 20.0), ("🍒", 3, 5.0), ("💰", 4, 2.5), ("7️⃣", 10, 0.5)]
 SLOT_SYMBOLS = [sym for sym, _, _ in SLOT_PAYOUTS]
 assert abs(sum(m * c for _, m, c in SLOT_PAYOUTS) / 100 - 0.90) < 1e-9
 
+# Optional still symbols: upload emojis with these names in the Developer Portal → Emojis.
+# If one is missing, the bot falls back to the normal Discord emoji.
 SLOT_EMOJI_NAMES = {
     "🍆": "slot_eggplant",
     "💖": "slot_heart",
@@ -640,6 +621,7 @@ def sym_emoji(sym: str) -> str:
 
 
 def lever_emoji(pulled: bool) -> str:
+    """Optional emojis: slot_lever_up / slot_lever_down. Fallback: 🕹️"""
     return APP_EMOJIS.get("slot_lever_down" if pulled else "slot_lever_up", "🕹️")
 
 
@@ -658,6 +640,7 @@ def roll_slots():
 
 def slot_text(reels, pulled: bool, line: str, payout: Optional[int] = None, mult: int = 0,
               balance: int = 0) -> str:
+    """Plain message (no embed): reel row with dividers + lever, then the result line."""
     text = f"━━🎰 **SLOTS** 🎰━━\n### ┃ {reels[0]} ┃ {reels[1]} ┃ {reels[2]} ┃　{lever_emoji(pulled)}\n{line}"
     if payout is not None:
         text += f"\n-# 💸 Payout {COIN} {fmt(payout)}" + (f" (x{mult})" if mult else "") + f"  •  💰 Balance {COIN} {fmt(balance)}"
@@ -689,16 +672,16 @@ async def slots(ctx, bet: str):
         def cell(i: int, stopped: int) -> str:
             if i < stopped:
                 return sym_emoji(reels[i])
-            return spin or sym_emoji(random.choice(SLOT_SYMBOLS))
+            return spin or sym_emoji(random.choice(SLOT_SYMBOLS))  # animated emoji, or flickering symbols
 
         def frame(stopped: int):
             return [cell(i, stopped) for i in range(3)]
 
         spinning = f"**{name}** bet {COIN} **{fmt(amount)}** • *spinning...*"
-        msg = await ctx.send(slot_text(frame(0), False, spinning))
+        msg = await ctx.send(slot_text(frame(0), False, spinning))  # lever starts up
         if spin:
             stages = [(0, 1.0), (1, 1.0), (2, 1.0)]
-        else:
+        else:  # no animated emoji: flicker the reels, then stop them one by one
             stages = [(0, 0.7), (0, 0.7), (0, 0.7), (1, 0.7), (1, 0.7), (2, 0.7), (2, 0.7)]
         for stopped, delay in stages:
             await asyncio.sleep(delay)
@@ -706,18 +689,19 @@ async def slots(ctx, bet: str):
         await asyncio.sleep(0.8)
 
         if payout > amount:
-            result = pick(WIN_LINES, payout)
+            result, color = pick(WIN_LINES, payout), GREEN
         elif payout == amount:
-            result = pick(REFUND_LINES, payout)
+            result, color = pick(REFUND_LINES, payout), YELLOW
         else:
-            result = pick(LOSE_LINES, amount)
+            result, color = pick(LOSE_LINES, amount), RED
         final = f"**{name}** bet {COIN} **{fmt(amount)}** {result}"
         await safe_edit(msg, content=slot_text(
-            [sym_emoji(r) for r in reels], True, final, payout, mult, u["balance"]))
+            [sym_emoji(r) for r in reels], True, final, payout, mult, u["balance"]))  # lever stays down
     finally:
         game_end(uid, "slot")
 
 
+# ── Blackjack  →  asc bj <bet> ──
 CARD_RANKS = ["A", "2", "3", "4", "5", "6", "7", "8", "9", "10", "J", "Q", "K"]
 CARD_SUITS = ["♠", "♥", "♦", "♣"]
 BJ_HIT, BJ_STAND = "👊", "🛑"
@@ -747,7 +731,8 @@ def hand_value(cards) -> int:
     return total
 
 
-CARD_SCALE = 0.35
+# ── Card renderer (Pillow): draws real playing cards as an image ──
+CARD_SCALE = 0.35  # make the cards smaller/bigger here (1.0 = old big size)
 
 
 def u(v: float) -> int:
@@ -762,7 +747,7 @@ def _font(size: int):
     if size not in _FONTS:
         try:
             _FONTS[size] = ImageFont.load_default(size=size)
-        except TypeError:
+        except TypeError:  # very old Pillow
             _FONTS[size] = ImageFont.load_default()
     return _FONTS[size]
 
@@ -779,7 +764,7 @@ def _draw_suit(d, suit: str, cx: float, cy: float, s: float, col):
             d.ellipse((cx + dx * s - 0.3 * s, cy + 0.1 * s - 0.3 * s, cx + dx * s + 0.3 * s, cy + 0.1 * s + 0.3 * s), fill=col)
         d.polygon([(cx - 0.52 * s, cy + 0.02 * s), (cx + 0.52 * s, cy + 0.02 * s), (cx, cy - 0.66 * s)], fill=col)
         d.polygon([(cx, cy + 0.1 * s), (cx - 0.2 * s, cy + 0.66 * s), (cx + 0.2 * s, cy + 0.66 * s)], fill=col)
-    else:
+    else:  # ♣
         for dx, dy in ((0, -0.3), (-0.3, 0.1), (0.3, 0.1)):
             d.ellipse((cx + dx * s - 0.24 * s, cy + dy * s - 0.24 * s, cx + dx * s + 0.24 * s, cy + dy * s + 0.24 * s), fill=col)
         d.polygon([(cx, cy + 0.05 * s), (cx - 0.2 * s, cy + 0.66 * s), (cx + 0.2 * s, cy + 0.66 * s)], fill=col)
@@ -824,6 +809,7 @@ def render_table(player, dealer, hide_dealer: bool) -> io.BytesIO:
     img.save(buf, "PNG")
     buf.seek(0)
     return buf
+# ── end card renderer ──
 
 
 def bj_embed(member, bet, player, dealer, status, reveal=False, color=BJ_COLOR):
@@ -864,7 +850,7 @@ async def blackjack(ctx, bet: str):
         player = [deck.pop(), deck.pop()]
         dealer = [deck.pop(), deck.pop()]
         pv, dv = hand_value(player), hand_value(dealer)
-        if pv == 21 or dv == 21:
+        if pv == 21 or dv == 21:  # natural blackjack check
             if pv == dv:
                 payout, status, color = amount, "Both have blackjack, " + pick(REFUND_LINES, amount), YELLOW
             elif pv == 21:
@@ -888,6 +874,7 @@ async def blackjack(ctx, bet: str):
         def check(p: discord.RawReactionActionEvent):
             return p.message_id == msg.id and p.user_id == uid and str(p.emoji) in (BJ_HIT, BJ_STAND)
 
+        # Player turn: react 👊 to hit, 🛑 to stand (removing a reaction also counts)
         while hand_value(player) < 21:
             waits = {
                 asyncio.create_task(bot.wait_for("raw_reaction_add", check=check)),
@@ -902,6 +889,7 @@ async def blackjack(ctx, bet: str):
             if hand_value(player) < 21:
                 await bj_edit(msg, ctx.author, amount, player, dealer, "game in progress")
 
+        # Dealer turn (animated: flip the hidden card, then draw one card at a time)
         pv = hand_value(player)
         if pv <= 21:
             await bj_edit(msg, ctx.author, amount, player, dealer, "dealer reveals... 👀", True)
@@ -930,6 +918,7 @@ async def blackjack(ctx, bet: str):
 
 
 # ───────────────────────── ARTHUR LEYWIN COMMANDS ─────────────────────────
+# Fan commands themed on Arthur Leywin (The Beginning After the End). All texts are original.
 ARTHUR_COLOR = 0x6C5CE7
 ARTHUR_FACTS = [
     "Arthur is reborn into a new world as the son of Reynolds and Alice Leywin.",
@@ -954,7 +943,7 @@ TRAIN_SCENES = [
     "You trained with Sylvie watching and cheering you on.",
     "You worked on your footwork until every step was clean.",
 ]
-TRAIN_COOLDOWN = 1800
+TRAIN_COOLDOWN = 1800  # 30 minutes
 POWER_TIERS = [
     (0, "Novice Mage", "🌱"),
     (5, "Apprentice", "📘"),
@@ -1037,7 +1026,8 @@ async def power(ctx, member: Optional[discord.Member] = None):
     await ctx.send(embed=e)
 
 
-HUNT_COOLDOWN = 2700
+# ── More Arthur Leywin fan commands (all texts are original) ──
+HUNT_COOLDOWN = 2700  # 45 minutes
 SPAR_COOLDOWN = 20
 SPAR_LAST: dict = {}
 HUNT_PLACES = ["the Beast Glades", "a misty mana forest", "an old ruined outpost", "a quiet mountain pass"]
@@ -1068,7 +1058,8 @@ SPELLS = [
     ("Flame Lance", "🔥"), ("Wind Slash", "🌪️"), ("Stone Spike", "🪨"), ("Water Whip", "🌊"),
     ("Lightning Step", "⚡"), ("Mana Burst", "💥"), ("Frost Wall", "❄️"), ("Shadow Veil", "🌑"),
 ]
-CHARACTERS = [
+CHARACTERS = [  # (name, icon, faction, trait) — short summaries in my own words, checked against the TBATE wiki
+    # Dicathen
     ("Arthur Leywin", "🗡️", "Dicathen", "The reborn King Grey: the strongest Lance, wielder of an aether core and head of the Leywin Clan, bonded to Sylvie, who calls him Papa."),
     ("Sylvie", "🐉", "Dicathen", "Arthur's bonded companion and the daughter of Sylvia and Agrona, and granddaughter of Kezess and Myre. She calls Arthur Papa and protects him fiercely."),
     ("Regis", "🐺", "Dicathen", "Arthur's sentient asuran weapon, a sarcastic wolf-like companion grown from Acclorite, with a personality blended from Arthur, Sylvie, Sylvia and Uto."),
@@ -1083,6 +1074,7 @@ CHARACTERS = [
     ("Aya Grephin", "🌫️", "Dicathen • Lance", "Codename Phantasm: an elven Lance with a deliberately alluring voice, the Lances' interrogation specialist, who hides in illusion and sound."),
     ("Olfred Warend", "🪨", "Dicathen • Lance", "Codename Balrog: the oldest Lance, a strict and guarded dwarf with magma magic whose undying loyalty belongs to Rahdeas."),
     ("Mica Earthborn", "⛏️", "Dicathen • Lance", "A childish-looking dwarf Lance: playful, chirpy and fond of talking about herself in the third person."),
+    # Alacrya
     ("Agrona Vritra", "👁️", "Alacrya • High Sovereign", "A calm, intelligent and manipulative basilisk, fascinated by lesser beings and by aether."),
     ("Cecilia, the Legacy", "🔮", "Alacrya", "Nico's former fiancée, cold as a child until he and Grey befriended her, reincarnated by Agrona into Tessia's body."),
     ("Seris Vritra", "🕯️", "Alacrya • Scythe of Sehz-Clar", "Cold, elegant and stoic on the surface, but devoted to Alacrya's people and her own, and later a rebel against Agrona."),
@@ -1093,6 +1085,7 @@ CHARACTERS = [
     ("Nico Sever", "🩸", "Alacrya • Scythe", "Arthur's best friend from his past life, now cold, cruel and quick to anger."),
     ("Uto", "🌑", "Alacrya • Retainer", "Dragoth's retainer: a tall, lean sadist who enjoys watching his victims suffer."),
     ("Caera Denoir", "🌙", "Alacrya • Highblood", "A Vritra-blooded noble and Soulfire swordswoman who becomes Arthur's closest companion in Alacrya."),
+    # Asuras
     ("Kezess Indrath", "🐲", "Asura • Indrath Clan", "The benevolent-but-strict king of the asuras and ruler of Epheotus, who demands the utmost respect."),
     ("Sylvia", "🐉", "Asura • Indrath Clan", "Sylvie's mother, Kezess and Myre's daughter and a mother figure to Arthur: kind, patient and warm, unlike the rest of her clan, who values every life."),
     ("Myre", "💧", "Asura • Indrath Clan", "Kezess's queen: kind and helpful, a Vivum healer and a demanding trainer who mentored Arthur."),
@@ -1103,6 +1096,9 @@ CHARACTERS = [
     ("Wren Kain IV", "🛠️", "Asura • Kain Clan", "An eccentric, unorthodox artifact-maker who loves golems and sides with Aldir against Kezess."),
 ]
 
+# How important each character is to the story, from 1 to 10 (10 = most important). Edit freely.
+# Normal users: the MORE important, the RARER the character (chance is proportional to 11 - importance).
+# The bot owner gets the opposite and much stronger (see OWNER_BOOST): Arthur is by far the most likely.
 CHARACTER_IMPORTANCE = {
     "Arthur Leywin": 10,
     "Sylvie": 9,
@@ -1139,8 +1135,13 @@ CHARACTER_IMPORTANCE = {
 }
 
 
+OWNER_BOOST = 8  # higher = the owner gets the most important characters (Arthur first) more often
+
+
 def character_weights(owner_odds: bool):
-    return [CHARACTER_IMPORTANCE[c[0]] if owner_odds else 11 - CHARACTER_IMPORTANCE[c[0]] for c in CHARACTERS]
+    if owner_odds:
+        return [CHARACTER_IMPORTANCE[c[0]] ** OWNER_BOOST for c in CHARACTERS]
+    return [11 - CHARACTER_IMPORTANCE[c[0]] for c in CHARACTERS]
 
 
 def rarity_label(p: float) -> str:
@@ -1152,52 +1153,63 @@ def rarity_label(p: float) -> str:
         return "💙 Rare"
     return "⚪ Common"
 
-
+# ════════════════ IMAGES (you fill these in) ════════════════
+# Put an image link between the quotes. Two kinds of links work:
+#   1) BEST: in your private image channel, right-click (or long-press) the message that holds the picture
+#      → "Copy Message Link". Upload the picture as a file, not as a pasted link. The bot reads the
+#      picture straight from that message, so it never expires. The bot needs access to that channel.
+#   2) Any normal direct image link (https://.../picture.png).
+# Leave "" to keep the default (the user's avatar on character cards, no picture on timeline eras).
 CHARACTER_IMAGES = {
-    "Arthur Leywin": "https://discord.com/channels/1571544485182181500/1581318580484444311/1581323898635690005",
-    "Sylvie": "https://discord.com/channels/1571544485182181500/1581318580484444311/1581324417076564011",
-    "Regis": "https://discord.com/channels/1571544485182181500/1581318580484444311/1581398230804209804",
-    "Ellie Leywin": "https://discord.com/channels/1571544485182181500/1581318580484444311/1581324817917812779",
-    "Reynolds Leywin": "https://discord.com/channels/1571544485182181500/1581318580484444311/1581325340700188756",
-    "Alice Leywin": "https://discord.com/channels/1571544485182181500/1581318580484444311/1581325608011440249",
-    "Tessia Eralith": "https://discord.com/channels/1571544485182181500/1581318580484444311/1581325894444781818",
-    "Virion Eralith": "https://discord.com/channels/1571544485182181500/1581318580484444311/1581326216735101052",
-    "Varay Aurae": "https://discord.com/channels/1571544485182181500/1581318580484444311/1581326890109505738",
-    "Bairon Wykes": "https://discord.com/channels/1571544485182181500/1581318580484444311/1581327166719926364",
-    "Alea Triscan": "https://discord.com/channels/1571544485182181500/1581318580484444311/1581327339810455565",
-    "Aya Grephin": "https://discord.com/channels/1571544485182181500/1581318580484444311/1581327849292435456",
-    "Olfred Warend": "https://discord.com/channels/1571544485182181500/1581318580484444311/1581328254369792060",
-    "Mica Earthborn": "https://discord.com/channels/1571544485182181500/1581318580484444311/1581328331972808786",
-    "Agrona Vritra": "https://discord.com/channels/1571544485182181500/1581318580484444311/1581328699658338507",
-    "Cecilia, the Legacy": "https://discord.com/channels/1571544485182181500/1581318580484444311/1581329884003700919",
-    "Seris Vritra": "https://discord.com/channels/1571544485182181500/1581318580484444311/1581330098546810917",
-    "Cadell Vritra": "https://discord.com/channels/1571544485182181500/1581318580484444311/1581330308392030238",
-    "Dragoth Vritra": "https://discord.com/channels/1571544485182181500/1581318580484444311/1581330615477993482",
-    "Melzri Vritra": "https://discord.com/channels/1571544485182181500/1581318580484444311/1581330831165620325",
-    "Viessa Vritra": "https://discord.com/channels/1571544485182181500/1581318580484444311/1581331201241776319",
-    "Nico Sever": "https://discord.com/channels/1571544485182181500/1581318580484444311/1581331493970645197",
-    "Uto": "https://discord.com/channels/1571544485182181500/1581318580484444311/1581331723751268524",
-    "Caera Denoir": "https://discord.com/channels/1571544485182181500/1581318580484444311/1581331984578388019",
-    "Kezess Indrath": "https://discord.com/channels/1571544485182181500/1581318580484444311/1581332274278830322",
-    "Sylvia": "https://discord.com/channels/1571544485182181500/1581318580484444311/1581333192508710973",
-    "Myre": "https://discord.com/channels/1571544485182181500/1581318580484444311/1581332627321786478",
-    "Windsom": "https://discord.com/channels/1571544485182181500/1581318580484444311/1581333380920901883",
-    "Aldir": "https://discord.com/channels/1571544485182181500/1581318580484444311/1581333543370358934",
-    "Kordri": "https://discord.com/channels/1571544485182181500/1581318580484444311/1581333750057271426",
-    "Mordain Asclepius": "https://discord.com/channels/1571544485182181500/1581318580484444311/1581333997945094147",
-    "Wren Kain IV": "https://discord.com/channels/1571544485182181500/1581318580484444311/1581334202232606910",
+    # ── Dicathen ──
+    "Arthur Leywin": "https://discord.com/channels/1571544485182181500/1581318580484444311/1581323898635690005",  # 8
+    "Sylvie": "https://discord.com/channels/1571544485182181500/1581318580484444311/1581324417076564011",  # 9
+    "Regis": "https://discord.com/channels/1571544485182181500/1581318580484444311/1581398230804209804",  # added later
+    "Ellie Leywin": "https://discord.com/channels/1571544485182181500/1581318580484444311/1581324817917812779",  # 10
+    "Reynolds Leywin": "https://discord.com/channels/1571544485182181500/1581318580484444311/1581325340700188756",  # 11
+    "Alice Leywin": "https://discord.com/channels/1571544485182181500/1581318580484444311/1581325608011440249",  # 12
+    "Tessia Eralith": "https://discord.com/channels/1571544485182181500/1581318580484444311/1581325894444781818",  # 13
+    "Virion Eralith": "https://discord.com/channels/1571544485182181500/1581318580484444311/1581326216735101052",  # 14
+    "Varay Aurae": "https://discord.com/channels/1571544485182181500/1581318580484444311/1581326890109505738",  # 15
+    "Bairon Wykes": "https://discord.com/channels/1571544485182181500/1581318580484444311/1581327166719926364",  # 16
+    "Alea Triscan": "https://discord.com/channels/1571544485182181500/1581318580484444311/1581327339810455565",  # 17
+    "Aya Grephin": "https://discord.com/channels/1571544485182181500/1581318580484444311/1581327849292435456",  # 18
+    "Olfred Warend": "https://discord.com/channels/1571544485182181500/1581318580484444311/1581328254369792060",  # 19
+    "Mica Earthborn": "https://discord.com/channels/1571544485182181500/1581318580484444311/1581328331972808786",  # 20
+    # ── Alacrya ──
+    "Agrona Vritra": "https://discord.com/channels/1571544485182181500/1581318580484444311/1581328699658338507",  # 21
+    "Cecilia, the Legacy": "https://discord.com/channels/1571544485182181500/1581318580484444311/1581329884003700919",  # 22
+    "Seris Vritra": "https://discord.com/channels/1571544485182181500/1581318580484444311/1581330098546810917",  # 23
+    "Cadell Vritra": "https://discord.com/channels/1571544485182181500/1581318580484444311/1581330308392030238",  # 24
+    "Dragoth Vritra": "https://discord.com/channels/1571544485182181500/1581318580484444311/1581330615477993482",  # 25
+    "Melzri Vritra": "https://discord.com/channels/1571544485182181500/1581318580484444311/1581330831165620325",  # 26
+    "Viessa Vritra": "https://discord.com/channels/1571544485182181500/1581318580484444311/1581331201241776319",  # 27
+    "Nico Sever": "https://discord.com/channels/1571544485182181500/1581318580484444311/1581331493970645197",  # 28
+    "Uto": "https://discord.com/channels/1571544485182181500/1581318580484444311/1581331723751268524",  # 29
+    "Caera Denoir": "https://discord.com/channels/1571544485182181500/1581318580484444311/1581331984578388019",  # 30
+    # ── Asura ──
+    "Kezess Indrath": "https://discord.com/channels/1571544485182181500/1581318580484444311/1581332274278830322",  # 31
+    "Sylvia": "https://discord.com/channels/1571544485182181500/1581318580484444311/1581333192508710973",  # 32
+    "Myre": "https://discord.com/channels/1571544485182181500/1581318580484444311/1581332627321786478",  # 33
+    "Windsom": "https://discord.com/channels/1571544485182181500/1581318580484444311/1581333380920901883",  # 34
+    "Aldir": "https://discord.com/channels/1571544485182181500/1581318580484444311/1581333543370358934",  # 35
+    "Kordri": "https://discord.com/channels/1571544485182181500/1581318580484444311/1581333750057271426",  # 36
+    "Mordain Asclepius": "https://discord.com/channels/1571544485182181500/1581318580484444311/1581333997945094147",  # 37
+    "Wren Kain IV": "https://discord.com/channels/1571544485182181500/1581318580484444311/1581334202232606910",  # 38
 }
+# Timeline images are set inside ERAS below: look for the  "image": ""  line of each era.
 
-IMAGE_CACHE: dict = {}
-IMAGE_TTL = 12 * 3600
+IMAGE_CACHE: dict = {}  # message link -> (picture url, time fetched)
+IMAGE_TTL = 12 * 3600   # Discord file links expire after about 24h, so refresh them regularly
 
 
 async def resolve_image(ref: Optional[str]) -> Optional[str]:
+    """Turn a message link or a direct link from the lists above into a picture URL (or None)."""
     if not ref:
         return None
     m = re.match(r"https?://(?:\w+\.)?discord(?:app)?\.com/channels/(?:\d+|@me)/(\d+)/(\d+)", ref)
     if not m:
-        return ref
+        return ref  # a normal image link
     cached = IMAGE_CACHE.get(ref)
     if cached and time.time() - cached[1] < IMAGE_TTL:
         return cached[0]
@@ -1212,12 +1224,12 @@ async def resolve_image(ref: Optional[str]) -> Optional[str]:
         print("Image fetch failed:", ref, e)
     return None
 
-
 PAST_LIVES = [
     "a retired royal tea taster", "a night-shift castle guard", "a travelling bard with no voice",
     "a stray cat's personal assistant", "a blacksmith who only made spoons", "a very serious librarian",
     "a farmer who talked to his crops", "a court jester nobody laughed at",
 ]
+
 
 DUEL_ARENAS = ["the Beast Glades", "the Xyrus Academy arena", "a ruined Dicathen outpost", "an Asura courtyard in the clouds"]
 DUEL_OPENERS = [
@@ -1371,17 +1383,20 @@ async def character(ctx, member: Optional[discord.Member] = None):
     member = member or ctx.author
     is_owner = member.id == OWNER_ID or await bot.is_owner(member)
     weights = character_weights(owner_odds=is_owner)
-    rng = random if is_owner else random.Random(member.id)
+    # everybody gets one fixed result per day (the day changes at midnight, Turkey time)
+    today = datetime.datetime.now(datetime.timezone(datetime.timedelta(hours=3))).date()
+    rng = random.Random(f"{member.id}:{today}")
     pick_i = rng.choices(range(len(CHARACTERS)), weights=weights)[0]
     name, icon, faction, trait = CHARACTERS[pick_i]
-    chance = weights[pick_i] / sum(weights)
+    normal = character_weights(owner_odds=False)  # the card always shows the normal odds, so the owner's reversed odds stay hidden
+    chance = normal[pick_i] / sum(normal)
     e = card(member, f"{member.display_name} is...", color=ARTHUR_COLOR, footer="Character")
     e.description = f"## {icon} {name}\n**{faction}** • {trait}"
-    e.add_field(name="👑 Owner odds" if is_owner else "🎲 Chance", value=f"{chance:.1%} • {rarity_label(chance)}")
-    e.set_footer(text=f"{FOOTER} • Character • Fan-made summary")
+    e.add_field(name="🎲 Chance", value=f"{chance:.1%} • {rarity_label(chance)}")
+    e.set_footer(text=f"{FOOTER} • Character • Changes every day")
     img = await resolve_image(CHARACTER_IMAGES.get(name))
     if img:
-        e.set_thumbnail(url=img)
+        e.set_thumbnail(url=img)  # character picture instead of the avatar
     await ctx.send(embed=e)
 
 
@@ -1395,45 +1410,46 @@ async def reborn(ctx, member: Optional[discord.Member] = None):
     await ctx.send(embed=e)
 
 
+# ── Arthur's life timeline (fan summary, written in my own words) ──
 ERAS = [
     {
         "name": "Before the isekai", "icon": "👑", "color": 0x95A5A6,
-        "image": "https://discord.com/channels/1571544485182181500/1581318580484444311/1581320299738177537",
+        "image": "https://discord.com/channels/1571544485182181500/1581318580484444311/1581320299738177537",  # ← ERA 1/7: Before the isekai  (paste its image link between the quotes)
         "text": "Before everything, he lived as **King Grey**, a ruler who won through skill and discipline. "
                 "He had power and respect, but never the simple warmth of a real family.",
         "people": "Few close ones, mostly rivals and allies", "mood": "Strong, but lonely",
     },
     {
         "name": "Reborn", "icon": "🌱", "color": 0x2ECC71,
-        "image": "https://discord.com/channels/1571544485182181500/1581318580484444311/1581320938480476353",
+        "image": "https://discord.com/channels/1571544485182181500/1581318580484444311/1581320938480476353",  # ← ERA 2/7: Reborn  (paste its image link between the quotes)
         "text": "He opens his eyes in a new world as **Arthur Leywin**, son of Reynolds and Alice, "
                 "with his old memories intact. This time he wants to live differently and protect the people he loves.",
         "people": "Reynolds, Alice", "mood": "Grateful and determined",
     },
     {
         "name": "Note", "icon": "🎭", "color": 0x27AE60,
-        "image": "https://discord.com/channels/1571544485182181500/1581318580484444311/1581321668389765120",
+        "image": "https://discord.com/channels/1571544485182181500/1581318580484444311/1581321668389765120",  # ← ERA 3/7: Note  (paste its image link between the quotes)
         "text": "He is known to the Xyrus Adventurers' Guild by the alias **Note**. "
                 "He takes on jobs, keeps growing stronger and learns how big and dangerous the world of Dicathen really is, with Sylvie at his side.",
         "people": "Sylvie", "mood": "Careful and quietly ambitious",
     },
     {
         "name": "Academy days", "icon": "🎓", "color": 0x3498DB,
-        "image": "https://discord.com/channels/1571544485182181500/1581318580484444311/1581322187615510530",
+        "image": "https://discord.com/channels/1571544485182181500/1581318580484444311/1581322187615510530",  # ← ERA 4/7: Academy days  (paste its image link between the quotes)
         "text": "At the academy he meets new friends and rivals, tests his skills against talented mages "
                 "and starts to stand out far beyond his age.",
         "people": "Tessia and his classmates", "mood": "Focused and hopeful",
     },
     {
         "name": "The Lance", "icon": "🗡️", "color": 0xF1C40F,
-        "image": "https://discord.com/channels/1571544485182181500/1581318580484444311/1581322600355856426",
+        "image": "https://discord.com/channels/1571544485182181500/1581318580484444311/1581322600355856426",  # ← ERA 5/7: The Lance  (paste its image link between the quotes)
         "text": "He becomes a **Lance** under the code name **Godspell**, a defender of Dicathen who still relies on his mana core, "
                 "and carries the weight of a war that keeps growing.",
         "people": "The other Lances, Sylvie, Tessia", "mood": "Powerful, but burdened",
     },
     {
         "name": "After Sylvie's sacrifice", "icon": "💔", "color": 0x6C3483, "spoiler": True,
-        "image": "https://discord.com/channels/1571544485182181500/1581318580484444311/1581322929726033920",
+        "image": "https://discord.com/channels/1571544485182181500/1581318580484444311/1581322929726033920",  # ← ERA 6/7: After Sylvie's sacrifice  (paste its image link between the quotes)
         "text": "Sylvie gives up her physical body to save him during the fight with Cadell and Nico's reincarnation. "
                 "His mana core is left shattered and his body is now part-asura. "
                 "In the **Relictombs**, guided by Sylvia's message, he forges an **aether core** from the fragments of his broken mana core, "
@@ -1442,7 +1458,7 @@ ERAS = [
     },
     {
         "name": "Asura of the Leywin Clan", "icon": "🌌", "color": 0x1ABC9C, "spoiler": True,
-        "image": "https://discord.com/channels/1571544485182181500/1581318580484444311/1581323487883174006",
+        "image": "https://discord.com/channels/1571544485182181500/1581318580484444311/1581323487883174006",  # ← ERA 7/7: Asura of the Leywin Clan  (paste its image link between the quotes)
         "text": "After mastering Fate, he is named an **asura** by the Council of the Great Eight, "
                 "the first of an entirely new race, the **archons**. The **Leywin Clan** joins the Great Eight with Arthur as its head.",
         "people": "Sylvie, Regis and his family", "mood": "Powerful and at peace with his path",
@@ -1580,7 +1596,8 @@ def can_act(ctx, target: discord.Member) -> Optional[str]:
 
 
 def mod_card(member, title, desc, color):
-    return card(member, title, desc, color, footer="Moderation")
+    e = card(member, title, desc, color, footer="Moderation")
+    return e
 
 
 @multi("kick", [], "Kick a member")
@@ -1750,7 +1767,7 @@ HELP = {
             ("spar <user>", "Challenge a member to a mana duel (they must accept)", "Bir üyeye mana düellosu teklif et (kabul etmeli)", ["duel"]),
             ("spell", "Cast a random spell", "Rastgele bir büyü yap", ["cast"]),
             ("advice", "Advice Arthur would give", "Arthur'un vereceği bir tavsiye", ["wisdom"]),
-            ("character [user]", "Which character are you? (story-important ones are rarer)", "Hangi karaktersin? (hikayede önemli olanlar daha nadir)", ["who"]),
+            ("character [user]", "Which character are you today? (changes daily; story-important ones are rarer)", "Bugün hangi karaktersin? (her gün değişir; hikayede önemli olanlar daha nadir)", ["who"]),
             ("reborn [user]", "Your past life and new rank", "Geçmiş hayatın ve yeni rütben", []),
         ],
     },
@@ -1928,26 +1945,7 @@ async def on_command_error(ctx, error):
         pass
 
 
-async def run_bot_with_retry(token: str):
-    delay = 30
-    while True:
-        try:
-            await bot.start(token)
-            break
-        except discord.HTTPException as e:
-            if e.status == 429:
-                print(f"Discord rate limited login (429). Sleeping {delay}s before retry...")
-                await asyncio.sleep(delay)
-                delay = min(delay * 2, 300)
-            else:
-                print(f"Discord HTTPException during startup: {e}")
-                await asyncio.sleep(30)
-        except Exception as e:
-            print(f"Unexpected bot error: {repr(e)}")
-            await asyncio.sleep(30)
-
-
 if __name__ == "__main__":
     if not TOKEN:
         raise SystemExit("Missing TOKEN environment variable.")
-    asyncio.run(run_bot_with_retry(TOKEN))
+    bot.run(TOKEN)
