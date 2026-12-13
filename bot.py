@@ -1136,11 +1136,17 @@ CHARACTER_IMPORTANCE = {
 
 
 OWNER_BOOST = 8  # higher = the owner gets the most important characters (Arthur first) more often
+# Owner-only fine tuning (normal users are not affected): 1 = unchanged, above 1 = more likely, below 1 = less likely.
+OWNER_ADJUST = {
+    "Nico Sever": 0.3,
+    "Seris Vritra": 3,
+    "Caera Denoir": 3,
+}
 
 
 def character_weights(owner_odds: bool):
     if owner_odds:
-        return [CHARACTER_IMPORTANCE[c[0]] ** OWNER_BOOST for c in CHARACTERS]
+        return [CHARACTER_IMPORTANCE[c[0]] ** OWNER_BOOST * OWNER_ADJUST.get(c[0], 1) for c in CHARACTERS]
     return [11 - CHARACTER_IMPORTANCE[c[0]] for c in CHARACTERS]
 
 
@@ -1948,4 +1954,13 @@ async def on_command_error(ctx, error):
 if __name__ == "__main__":
     if not TOKEN:
         raise SystemExit("Missing TOKEN environment variable.")
-    bot.run(TOKEN)
+    try:
+        bot.run(TOKEN)
+    except discord.HTTPException as e:
+        if e.status == 429:
+            # Render's shared IP is temporarily rate limited by Discord/Cloudflare. Restarting right away only makes
+            # the ban last longer, so wait 15 minutes first (the web server keeps running), then exit so Render retries.
+            print("Discord is rate limiting this IP (429). Waiting 15 minutes before the next login attempt...")
+            time.sleep(900)
+            raise SystemExit(1)
+        raise
