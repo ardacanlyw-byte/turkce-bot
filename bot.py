@@ -35,7 +35,7 @@ MAX_BET = 275_000
 XP_COOLDOWN = 60
 BRAND_COLOR = 0x5865F2
 GREEN, RED, YELLOW, GOLD = 0x57F287, 0xED4245, 0xFEE75C, 0xF1C40F
-FOOTER = "Eternal Bot"
+FOOTER = "Arthur Leywin"
 
 # ───────────────────────── KEEP-ALIVE (Render) ─────────────────────────
 app = Flask(__name__)
@@ -43,7 +43,7 @@ app = Flask(__name__)
 
 @app.route("/")
 def home():
-    return "Eternal Bot is running"
+    return "Arthur Leywin bot is running"
 
 
 def run_web():
@@ -90,6 +90,14 @@ class Store:
         u.setdefault("last_msg", 0)
         u.setdefault("last_train", 0)
         u.setdefault("last_hunt", 0)
+        u.setdefault("inventory", {})
+        u.setdefault("buffs", {})
+        u.setdefault("guild_points", 0)
+        u.setdefault("hunts_won", 0)
+        u.setdefault("hunts_total", 0)
+        u.setdefault("duel_wins", 0)
+        u.setdefault("duel_losses", 0)
+        u.setdefault("duel_draws", 0)
         return u
 
 
@@ -99,6 +107,16 @@ store.load_local()
 
 def fmt(n: int) -> str:
     return f"{n:,}"
+
+
+def gold_icon() -> str:
+    """Betting currency icon: upload an emoji named  gold_coin  (Developer Portal -> Emojis) to replace the default 🪙."""
+    return APP_EMOJIS.get("gold_coin", "🪙")
+
+
+def gold(n: int, sign: str = "") -> str:
+    """Money is shown in TBATE's currency: gold coins (100 copper = 1 silver, 100 silver = 1 gold)."""
+    return f"{gold_icon()} **{sign}{fmt(n)}** gold"
 
 
 def xp_needed(level: int) -> int:
@@ -180,14 +198,14 @@ async def fail(ctx, text: str):
 
 def level_up_embed(member: discord.Member, old_level: int, u: dict, reward: int) -> discord.Embed:
     need = xp_needed(u["level"])
-    e = card(member, f"{member.display_name} leveled up!", color=GOLD, footer="Levels")
+    e = card(member, f"{member.display_name} broke through!", color=GOLD, footer="Levels")
     e.description = (
         f"## ✨ Level {old_level}  ➜  **Level {u['level']}**\n"
-        f"{member.mention}, keep chatting to climb higher!"
+        f"{member.mention}, your mana surges. Keep growing stronger!"
     )
-    e.add_field(name="🎁 Reward", value=f"{COIN} **+{fmt(reward)}**")
-    e.add_field(name="💰 Balance", value=f"{COIN} **{fmt(u['balance'])}**")
-    e.add_field(name="🎯 Next reward", value=f"{COIN} {fmt(level_reward(u['level'] + 1))}")
+    e.add_field(name="🎁 Reward", value=f"{gold(reward, '+')}")
+    e.add_field(name="💰 Balance", value=f"{gold(u['balance'])}")
+    e.add_field(name="🎯 Next reward", value=f"{gold_icon()} {fmt(level_reward(u['level'] + 1))} gold")
     e.add_field(
         name="📊 Progress to next level",
         value=f"{progress_bar(u['xp'], need)}  `{fmt(u['xp'])} / {fmt(need)} XP`",
@@ -202,9 +220,9 @@ def check_bet(uid: int, text: str):
     if bet is None or bet <= 0:
         return None, "❌ Enter a valid bet (e.g. `100`, `1k`, `half`, `all`)."
     if bet > MAX_BET:
-        return None, f"❌ Max bet is {COIN} **{fmt(MAX_BET)}**."
+        return None, f"❌ Max bet is {gold(MAX_BET)}."
     if bet > u["balance"]:
-        return None, f"❌ You only have {COIN} **{fmt(u['balance'])}**."
+        return None, f"❌ You only have {gold(u['balance'])}."
     return bet, None
 
 
@@ -341,8 +359,29 @@ async def push_backup():
             pass
 
 
+def enforce_owner_stats():
+    """All of the owner's real stats are always maxed (checked every minute)."""
+    if not OWNER_ID or not store.loaded:
+        return
+    u = store.user(OWNER_ID)
+    before = repr(u)
+    if u["level"] < 100:
+        u["level"], u["xp"] = 100, 0
+    others = [d.get("balance", 0) for k, d in store.data["users"].items() if k != str(OWNER_ID)]
+    u["balance"] = max(u["balance"], max(others, default=0) + 1)   # always the richest
+    u["streak"] = max(u["streak"], 365)
+    u["guild_points"] = max(u["guild_points"], GUILD_RANKS[-1][1])  # SS-class adventurer
+    u["hunts_total"] = max(u["hunts_total"], u["hunts_won"], 999)
+    u["hunts_won"] = u["hunts_total"]                              # never lost a hunt
+    u["duel_wins"] = max(u["duel_wins"], 999)
+    u["duel_losses"] = u["duel_draws"] = 0                         # never lost a duel
+    if repr(u) != before:
+        store.touch()
+
+
 @tasks.loop(minutes=1)
 async def backup_loop():
+    enforce_owner_stats()
     if not store.loaded or not store.dirty:
         return
     store.dirty = False
@@ -367,7 +406,9 @@ async def on_ready():
         await restore_backup()
     if not backup_loop.is_running():
         backup_loop.start()
-    await bot.change_presence(activity=discord.Game(name="asc help | /help"))
+    if not boss_loop.is_running():
+        boss_loop.start()
+    await bot.change_presence(activity=discord.Game(name="The Beginning After the End • asc help"))
 
 
 # ───────────────────────── XP / LEVELS ─────────────────────────
@@ -397,8 +438,8 @@ async def money(ctx, member: Optional[discord.Member] = None):
     member = member or ctx.author
     u = store.user(member.id)
     need = xp_needed(u["level"])
-    e = card(member, f"{member.display_name}'s Wallet", color=BRAND_COLOR, footer="Wallet")
-    e.description = f"## {COIN} {fmt(u['balance'])}"
+    e = card(member, f"{member.display_name}'s Gold Pouch", color=BRAND_COLOR, footer="Wallet")
+    e.description = f"## {gold_icon()} {fmt(u['balance'])} gold"
     e.add_field(name="🏆 Rank", value=f"**#{wealth_rank(member.id)}**")
     e.add_field(name="🏅 Level", value=f"**{u['level']}**")
     e.add_field(name="🔥 Streak", value=f"**{u['streak']}** day(s)")
@@ -425,10 +466,10 @@ async def daily(ctx):
     u["last_daily"] = now
     store.touch()
     s = min(u["streak"], 7)
-    e = card(ctx.author, "Daily Reward", color=GREEN, footer="Daily")
-    e.description = f"## 🎁 {COIN} +{fmt(amount)}\n{ctx.author.mention}, here's your daily reward!"
-    e.add_field(name="💰 Balance", value=f"{COIN} **{fmt(u['balance'])}**")
-    e.add_field(name="🔥 Streak", value=f"**{u['streak']}** day(s)")
+    e = card(ctx.author, "Adventurers' Guild reward", color=GREEN, footer="Daily")
+    e.description = f"## 🎁 {gold_icon()} +{fmt(amount)} gold\n{ctx.author.mention}, the guild paid out your daily mission reward!"
+    e.add_field(name="💰 Balance", value=f"{gold(u['balance'])}")
+    e.add_field(name="🔥 Mission streak", value=f"**{u['streak']}** day(s)")
     e.add_field(name="⏭️ Next daily", value=f"<t:{int(now + 86400)}:R>")
     e.add_field(name="📅 Weekly streak bonus", value=f"{progress_bar(s, 7, 7)}  `{s}/7`", inline=False)
     await ctx.send(embed=e)
@@ -443,16 +484,16 @@ async def give(ctx, member: discord.Member, amount: str):
     if value is None or value <= 0:
         return await fail(ctx, "❌ Enter a valid amount.")
     if value > sender["balance"]:
-        return await fail(ctx, f"❌ You only have {COIN} **{fmt(sender['balance'])}**.")
+        return await fail(ctx, f"❌ You only have {gold(sender['balance'])}.")
     receiver = store.user(member.id)
     sender["balance"] -= value
     receiver["balance"] += value
     store.touch()
-    e = card(ctx.author, "Transfer complete", color=GREEN, footer="Transfer", thumb=False)
+    e = card(ctx.author, "Gold handed over", color=GREEN, footer="Transfer", thumb=False)
     e.set_thumbnail(url=member.display_avatar.url)
-    e.description = f"## 💸 {COIN} {fmt(value)}\n{ctx.author.mention} ➜ {member.mention}"
-    e.add_field(name=f"{ctx.author.display_name}", value=f"{COIN} {fmt(sender['balance'])}")
-    e.add_field(name=f"{member.display_name}", value=f"{COIN} {fmt(receiver['balance'])}")
+    e.description = f"## 💸 {gold_icon()} {fmt(value)} gold\n{ctx.author.mention} ➜ {member.mention}"
+    e.add_field(name=f"{ctx.author.display_name}", value=f"{gold_icon()} {fmt(sender['balance'])} gold")
+    e.add_field(name=f"{member.display_name}", value=f"{gold_icon()} {fmt(receiver['balance'])} gold")
     await ctx.send(embed=e)
 
 
@@ -461,10 +502,10 @@ async def level(ctx, member: Optional[discord.Member] = None):
     member = member or ctx.author
     u = store.user(member.id)
     need = xp_needed(u["level"])
-    e = card(member, f"{member.display_name}'s Level", color=BRAND_COLOR, footer="Levels")
+    e = card(member, f"{member.display_name}'s Mana Core", color=BRAND_COLOR, footer="Levels")
     e.description = f"## 🏅 Level {u['level']}"
     e.add_field(name="✨ XP", value=f"**{fmt(u['xp'])}** / {fmt(need)}")
-    e.add_field(name="🎯 Next reward", value=f"{COIN} {fmt(level_reward(u['level'] + 1))}")
+    e.add_field(name="🎯 Next reward", value=f"{gold_icon()} {fmt(level_reward(u['level'] + 1))} gold")
     e.add_field(name="🏆 Rank", value=f"**#{wealth_rank(member.id)}**")
     e.add_field(name="📊 Progress", value=f"{progress_bar(u['xp'], need)}  `{int(u['xp'] / need * 100)}%`", inline=False)
     await ctx.send(embed=e)
@@ -477,8 +518,8 @@ async def leaderboard(ctx):
     lines = []
     for i, (uid, d) in enumerate(top):
         prefix = medals[i] if i < 3 else f"`{i + 1}.`"
-        lines.append(f"{prefix} <@{uid}> • Lv **{d.get('level', 0)}** — {COIN} **{fmt(d.get('balance', 0))}**")
-    e = card(ctx.author, "Richest Users", "\n".join(lines) or "Nobody here yet.", color=GOLD, footer="Leaderboard", thumb=False)
+        lines.append(f"{prefix} <@{uid}> • Lv **{d.get('level', 0)}** — {gold(d.get('balance', 0))}")
+    e = card(ctx.author, "Richest of Dicathen", "\n".join(lines) or "Nobody here yet.", color=GOLD, footer="Leaderboard", thumb=False)
     if ctx.guild and ctx.guild.icon:
         e.set_thumbnail(url=ctx.guild.icon.url)
     await ctx.send(embed=e)
@@ -490,28 +531,28 @@ def safe_name(member) -> str:
 
 
 WIN_LINES = [
-    "and you won {amt}!! 🎉",
-    "and luck is on your side! +{amt} ✨",
-    "and it's a win! You pocket {amt} 💸",
-    "and you nailed it! {amt} is yours 🔥",
-    "and the coins rain down: {amt} 🤑",
+    "and the Beast Glades smiled on you: {amt}!! 🎉",
+    "and Sylvie's luck is with you! +{amt} ✨",
+    "and you struck gold in the Relictombs: {amt} 💸",
+    "and a Dicathen merchant hands over {amt} 🤑",
+    "and a Lance would be proud, +{amt} 🔥",
 ]
 LOSE_LINES = [
-    "and you lost {amt}... 💀",
-    "and it's gone. Bye bye {amt} 👋",
-    "and luck wasn't with you this time... -{amt} 😔",
-    "and the house takes {amt} 🏦",
-    "and that's a miss. -{amt} 🥀",
+    "and a mana beast ran off with {amt}... 💀",
+    "and the Scythes of Alacrya took {amt} 🕯️",
+    "and Agrona's tax collectors seized {amt} 👁️",
+    "and the Relictombs swallowed {amt} 🌑",
+    "and the guild keeps {amt} for repairs 🏦",
 ]
 REFUND_LINES = [
-    "and you got your {amt} back 😮‍💨",
-    "and broke even, {amt} returned 🤝",
+    "and the guild returned your {amt} 🤝",
+    "and Sylvie nudged your {amt} back to you 🐉",
     "and nothing lost, nothing gained ({amt}) 😅",
 ]
 
 
 def pick(lines, amount: int) -> str:
-    return random.choice(lines).format(amt=f"{COIN} **{fmt(amount)}**")
+    return random.choice(lines).format(amt=gold(amount))
 
 
 async def safe_edit(msg, **kw):
@@ -583,7 +624,7 @@ async def coinflip(ctx, bet: str, side: str = "heads"):
             tail = f"**{result}!** " + pick(LOSE_LINES, amount)
         store.touch()
 
-        head = f"**{safe_name(ctx.author)}** spent {COIN} **{fmt(amount)}** and chose **{side}**\nThe coin spins... "
+        head = f"**{safe_name(ctx.author)}** spent {gold(amount)} and chose **{side}**\nThe coin spins... "
         spin = animated("coin_spin", "COIN_SPIN_EMOJI")
         if spin:
             msg = await ctx.send(head + spin)
@@ -643,7 +684,7 @@ def slot_text(reels, pulled: bool, line: str, payout: Optional[int] = None, mult
     """Plain message (no embed): reel row with dividers + lever, then the result line."""
     text = f"━━🎰 **SLOTS** 🎰━━\n### ┃ {reels[0]} ┃ {reels[1]} ┃ {reels[2]} ┃　{lever_emoji(pulled)}\n{line}"
     if payout is not None:
-        text += f"\n-# 💸 Payout {COIN} {fmt(payout)}" + (f" (x{mult})" if mult else "") + f"  •  💰 Balance {COIN} {fmt(balance)}"
+        text += f"\n-# 💸 Payout {gold_icon()} {fmt(payout)} gold" + (f" (x{mult})" if mult else "") + f"  •  💰 Balance {gold_icon()} {fmt(balance)} gold"
     return text
 
 
@@ -677,7 +718,7 @@ async def slots(ctx, bet: str):
         def frame(stopped: int):
             return [cell(i, stopped) for i in range(3)]
 
-        spinning = f"**{name}** bet {COIN} **{fmt(amount)}** • *spinning...*"
+        spinning = f"**{name}** bet {gold(amount)} • *spinning...*"
         msg = await ctx.send(slot_text(frame(0), False, spinning))  # lever starts up
         if spin:
             stages = [(0, 1.0), (1, 1.0), (2, 1.0)]
@@ -694,7 +735,7 @@ async def slots(ctx, bet: str):
             result, color = pick(REFUND_LINES, payout), YELLOW
         else:
             result, color = pick(LOSE_LINES, amount), RED
-        final = f"**{name}** bet {COIN} **{fmt(amount)}** {result}"
+        final = f"**{name}** bet {gold(amount)} {result}"
         await safe_edit(msg, content=slot_text(
             [sym_emoji(r) for r in reels], True, final, payout, mult, u["balance"]))  # lever stays down
     finally:
@@ -819,7 +860,7 @@ def bj_embed(member, bet, player, dealer, status, reveal=False, color=BJ_COLOR):
     dealer_score = hand_value(dealer) if reveal else f"{card_value(dealer[0][0])}+?"
     e.add_field(name="🎩 Dealer", value=f"`{dealer_score}`")
     e.add_field(name=f"👤 {member.display_name}", value=f"`{hand_value(player)}`")
-    e.add_field(name="💰 Bet", value=f"{COIN} {fmt(bet)}")
+    e.add_field(name="💰 Bet", value=f"{gold_icon()} {fmt(bet)} gold")
     e.set_image(url="attachment://table.png")
     file = discord.File(render_table(player, dealer, hide_dealer=not reveal), filename="table.png")
     return e, file
@@ -964,7 +1005,6 @@ def power_tier(lvl: int):
 async def arthur(ctx):
     e = discord.Embed(color=ARTHUR_COLOR, timestamp=discord.utils.utcnow())
     e.set_author(name="Arthur Leywin", icon_url=bot.user.display_avatar.url)
-    e.set_thumbnail(url=bot.user.display_avatar.url)
     e.description = (
         "## 🗡️ Arthur Leywin\n"
         "The reborn king of *The Beginning After the End*, starting over in a world of mana and magic."
@@ -974,10 +1014,15 @@ async def arthur(ctx):
     e.add_field(name="🌍 Home", value="Dicathen")
     e.add_field(name="📖 Did you know?", value=random.choice(ARTHUR_FACTS), inline=False)
     e.set_footer(text=f"{FOOTER} • Try asc train, asc sylvie, asc power")
+    img = await resolve_image(CHARACTER_IMAGES.get("Arthur Leywin"))
+    if img:
+        e.set_image(url=img)  # big picture at the bottom, like the timeline
+    else:
+        e.set_thumbnail(url=bot.user.display_avatar.url)
     await ctx.send(embed=e)
 
 
-@multi("train", ["tr"], "Train like Arthur to earn coins and XP")
+@multi("train", ["tr"], "Train like Arthur to earn gold and XP")
 async def train(ctx):
     u = store.user(ctx.author.id)
     now = time.time()
@@ -987,18 +1032,27 @@ async def train(ctx):
         return await cooldown_reply(ctx, f"🗡️ You're still recovering. Train again in **{m}m {sec}s**.")
     coins = random.randint(100, 400)
     xp = random.randint(20, 50)
+    doubled = u["buffs"].pop("weights", False)  # Training Weights: double rewards
+    if doubled:
+        coins, xp = coins * 2, xp * 2
     u["last_train"] = now
     u["balance"] += coins
+    u["guild_points"] += 1
+    old_rank = guild_rank(u["guild_points"] - 1)[0]
     old_level, bonus = grant_xp(u, xp)
     store.touch()
     e = card(ctx.author, "Training complete", color=ARTHUR_COLOR, footer="Training")
-    e.description = f"## 🗡️ {random.choice(TRAIN_SCENES)}"
-    e.add_field(name="🪙 Earned", value=f"{COIN} **+{fmt(coins)}**")
+    e.description = f"## 🗡️ {random.choice(TRAIN_SCENES)}" + ("\n🏋️ **Training Weights** doubled your rewards!" if doubled else "")
+    e.add_field(name="🪙 Earned", value=f"{gold(coins, '+')}")
     e.add_field(name="✨ XP", value=f"**+{xp}**")
+    e.add_field(name="🪪 Guild points", value="**+1**")
     e.add_field(name="⏭️ Next training", value=f"<t:{int(now + TRAIN_COOLDOWN)}:R>")
     await ctx.send(embed=e)
     if u["level"] > old_level:
         await ctx.send(embed=level_up_embed(ctx.author, old_level, u, bonus))
+    new_rank = guild_rank(u["guild_points"])[0]
+    if new_rank > old_rank:
+        await ctx.send(embed=rank_up_embed(ctx.author, new_rank))
 
 
 @multi("sylvie", [], "Spend a moment with Sylvie")
@@ -1006,6 +1060,9 @@ async def sylvie(ctx, member: Optional[discord.Member] = None):
     member = member or ctx.author
     e = discord.Embed(color=0x74B9FF, description=random.choice(SYLVIE_LINES).format(u=f"**{member.display_name}**"))
     e.set_author(name="Sylvie", icon_url=bot.user.display_avatar.url)
+    img = await resolve_image(CHARACTER_IMAGES.get("Sylvie"))
+    if img:
+        e.set_image(url=img)  # Sylvie's picture at the bottom
     await ctx.send(embed=e)
 
 
@@ -1030,20 +1087,28 @@ async def power(ctx, member: Optional[discord.Member] = None):
 HUNT_COOLDOWN = 2700  # 45 minutes
 SPAR_COOLDOWN = 20
 SPAR_LAST: dict = {}
-HUNT_PLACES = ["the Beast Glades", "a misty mana forest", "an old ruined outpost", "a quiet mountain pass"]
-HUNT_WIN = [
-    "You tracked down a mana beast and brought back its core.",
-    "You cleared a nest of beasts and collected their drops.",
-    "You scouted ahead, found a hidden stash and carried it home.",
-]
-HUNT_SMALL = [
-    "The hunt was short, but you found a few things worth selling.",
-    "You only found small beasts, yet it was still a decent trip.",
-]
-HUNT_NONE = [
-    "The area was silent. Nothing showed up today.",
-    "You waited for hours, but the beasts stayed away.",
-]
+HUNT_PLACES = ["the Beast Glades", "a misty mana forest", "an old ruined outpost", "a quiet mountain pass", "a Djinn dungeon"]
+
+# Mana beast classes in TBATE: E, D, C, B, A, AA, S (SS also exists but is almost never seen).
+# class: (icon, spawn weight, coin range, xp range, beast names)  — names are from the TBATE wiki
+BEAST_CLASSES = {
+    "E": ("⚪", 25, (40, 90), (5, 10), ["Snarler", "Fanged Bull"]),
+    "D": ("🟤", 24, (80, 160), (8, 15), ["Skitter"]),
+    "C": ("🟢", 18, (150, 300), (12, 22), ["wild C-class beast"]),
+    "B": ("🔵", 14, (300, 550), (20, 35), ["Sonic Hawk", "Widow Queen", "Black-fanged Wolf"]),
+    "A": ("🟣", 10, (600, 1000), (35, 55), ["Silver Coat Bear", "World Lion"]),
+    "AA": ("🟠", 6, (1100, 1800), (55, 80), ["Shadow Panther", "Hades Serpent"]),
+    "S": ("🔴", 3, (2000, 3500), (90, 150), ["Elderwood Guardian", "Phoenix Wrym", "Ravager", "Iron Hydrax", "Midnight Grizzly"]),
+}
+BEAST_ORDER = list(BEAST_CLASSES)  # weakest to strongest
+
+
+def hunt_win_chance(beast_class: str, level: int) -> float:
+    """Stronger beasts are harder to beat; a higher level helps. Always between 10% and 95%."""
+    idx = BEAST_ORDER.index(beast_class)
+    return max(0.10, min(0.95, 0.95 - 0.13 * idx + level * 0.008))
+
+
 ADVICE_LINES = [
     "Strength starts with knowing what you want to protect.",
     "Rest is part of training. Even kings need sleep.",
@@ -1054,9 +1119,22 @@ ADVICE_LINES = [
     "Control matters more than power. Anyone can be loud.",
     "Trust your companions. Nobody wins alone.",
 ]
+# Arthur's abilities (names from the TBATE wiki, short descriptions in my own words)
+# (name, icon, description, power range, spawn weight, tag)   tag = "" for normal skills, or the godrune type
 SPELLS = [
-    ("Flame Lance", "🔥"), ("Wind Slash", "🌪️"), ("Stone Spike", "🪨"), ("Water Whip", "🌊"),
-    ("Lightning Step", "⚡"), ("Mana Burst", "💥"), ("Frost Wall", "❄️"), ("Shadow Veil", "🌑"),
+    ("Burst Step", "💨", "A burst of speed built on the Thyestes art Mirage Walk.", (40, 120), 18, ""),
+    ("Burst Blade", "🌪️", "A single wind slash launched from the blade.", (80, 200), 16, ""),
+    ("Burst Strike", "👊", "An aether-powered punch almost too fast to see.", (120, 260), 13, ""),
+    ("King's Gambit", "♟️", "Split the mind into several thoughts at once.", (100, 250), 9, ""),
+    ("Realmheart", "👁️", "A Vivum godrune: see mana and aether, and bend mana with aether.", (100, 220), 9, "🔶 Godrune • Vivum"),
+    ("Spatium Godrune", "🌌", "A Spatium godrune: feel, sense and manipulate the space around him.", (150, 300), 7, "🔶 Godrune • Spatium"),
+    ("God Step", "🌀", "A Spatium godrune: move almost instantly along aetheric paths.", (200, 400), 7, "🔶 Godrune • Spatium"),
+    ("Aroa's Requiem", "⏪", "An Aevum godrune: turn back time on inorganic objects and repair them.", (150, 350), 5, "🔶 Godrune • Aevum"),
+    ("Aetheric God Step Sword", "⚔️", "A blade that appears right beside the opponent through God Step.", (300, 550), 5, ""),
+    ("Gauntlet Form", "🥊", "Regis slips into his hand and focuses the aether of his core into his fist.", (300, 550), 4, ""),
+    ("Destruction", "🔥", "A Vivum godrune of fire and destruction, held jointly with Regis.", (350, 600), 3, "🔶 Godrune • Vivum"),
+    ("Sword of Destruction", "🗡️", "Regis enters the aether sword and the blade burns in dark violet flames.", (450, 700), 2, "🔶 Godrune • Vivum"),
+    ("Static Void", "⏳", "Freeze time around the target.", (500, 800), 2, ""),
 ]
 CHARACTERS = [  # (name, icon, faction, trait) — short summaries in my own words, checked against the TBATE wiki
     # Dicathen
@@ -1098,7 +1176,7 @@ CHARACTERS = [  # (name, icon, faction, trait) — short summaries in my own wor
 
 # How important each character is to the story, from 1 to 10 (10 = most important). Edit freely.
 # Normal users: the MORE important, the RARER the character (chance is proportional to 11 - importance).
-# The bot owner gets the opposite and much stronger (see OWNER_BOOST): Arthur is by far the most likely.
+# The bot owner is handled separately: see OWNER_POOL below.
 CHARACTER_IMPORTANCE = {
     "Arthur Leywin": 10,
     "Sylvie": 9,
@@ -1135,18 +1213,21 @@ CHARACTER_IMPORTANCE = {
 }
 
 
-OWNER_BOOST = 8  # higher = the owner gets the most important characters (Arthur first) more often
-# Owner-only fine tuning (normal users are not affected): 1 = unchanged, above 1 = more likely, below 1 = less likely.
-OWNER_ADJUST = {
-    "Nico Sever": 0.3,
-    "Seris Vritra": 3,
-    "Caera Denoir": 3,
+# The owner only ever gets one of these characters. The numbers are percentages-like weights (they don't have to add up to 100).
+OWNER_POOL = {
+    "Arthur Leywin": 30,
+    "Sylvie": 18,
+    "Agrona Vritra": 14,
+    "Kezess Indrath": 12,
+    "Seris Vritra": 10,
+    "Caera Denoir": 10,
+    "Varay Aurae": 6,
 }
 
 
 def character_weights(owner_odds: bool):
     if owner_odds:
-        return [CHARACTER_IMPORTANCE[c[0]] ** OWNER_BOOST * OWNER_ADJUST.get(c[0], 1) for c in CHARACTERS]
+        return [OWNER_POOL.get(c[0], 0) for c in CHARACTERS]
     return [11 - CHARACTER_IMPORTANCE[c[0]] for c in CHARACTERS]
 
 
@@ -1234,7 +1315,38 @@ PAST_LIVES = [
     "a retired royal tea taster", "a night-shift castle guard", "a travelling bard with no voice",
     "a stray cat's personal assistant", "a blacksmith who only made spoons", "a very serious librarian",
     "a farmer who talked to his crops", "a court jester nobody laughed at",
+    "a courier who never once got lost", "a lighthouse keeper afraid of the sea",
+    "a street chef whose stall always sold out", "a retired mercenary who only took easy jobs",
+    "a monk who kept breaking his vow of silence", "a tax collector everyone avoided",
+    "a stable hand who was secretly a great rider", "a mapmaker who could not read maps",
 ]
+BIRTHPLACES = [
+    "a quiet village in the Kingdom of Sapin", "the busy streets of Xyrus City",
+    "the elven forests of Elenoir", "the dwarven halls of Darv", "a border town of Dicathen",
+    "a hidden corner of Alacrya",
+]
+DESTINIES = [  # what your second life could become
+    "🗡️ Become a Lance, one of Dicathen's strongest defenders",
+    "🎓 Graduate at the top of your class at Xyrus Academy",
+    "🎭 Work as an adventurer under a secret alias",
+    "🌿 Serve Elenoir as a ranger of the elven forests",
+    "⛏️ Forge legendary weapons in the halls of Darv",
+    "🕯️ Rise to become a Scythe of Alacrya",
+    "🐲 Be taken in by an asura clan on Epheotus",
+    "🌌 Earn the title of asura and found a clan of your own",
+    "🐺 Bond with a mana beast and fight side by side",
+    "🏡 Live a quiet life with your family, far from the war",
+    "⚡ Awaken a rare mana core and shock the whole continent",
+]
+GREY_MEMORIES = [  # facts about King Grey's first life
+    "You grew up an orphan in Etharia, in an orphanage beside your friends Nico and Cecilia.",
+    "You trained relentlessly under Lady Vera until you were ready to fight for the throne.",
+    "You became a master swordsman with reflexes few opponents could match.",
+    "You won the crown and ruled as king, respected and feared, but alone.",
+    "You died at 38 with a throne, plenty of power and nobody to share it with.",
+    "You never once felt the warmth of a real family, and you promised to change that.",
+]
+KING_GREY_CHANCE = 0.05  # chance (per day) that your past life is King Grey, so you are reborn as Arthur
 
 
 DUEL_ARENAS = ["the Beast Glades", "the Xyrus Academy arena", "a ruined Dicathen outpost", "an Asura courtyard in the clouds"]
@@ -1250,28 +1362,40 @@ DUEL_FINISHERS = [
 ]
 
 
-def duel_result(a: discord.Member, b: discord.Member) -> discord.Embed:
+def duel_result(a: discord.Member, b: discord.Member, wager: int = 0) -> discord.Embed:
     ua, ub = store.user(a.id), store.user(b.id)
     sa = ua["level"] * 3 + random.randint(0, 60)
     sb = ub["level"] * 3 + random.randint(0, 60)
     arena = random.choice(DUEL_ARENAS)
+    winner = None
     if abs(sa - sb) <= 3:
+        ua["duel_draws"] += 1
+        ub["duel_draws"] += 1
         verdict, color = "🤝 Neither mage yields. The duel ends in a draw, with mutual respect.", YELLOW
     else:
-        winner = a if sa > sb else b
+        winner, wu, lu = (a, ua, ub) if sa > sb else (b, ub, ua)
+        wu["duel_wins"] += 1
+        lu["duel_losses"] += 1
+        if wager:
+            lu["balance"] -= wager
+            wu["balance"] += wager
         verdict = "🏆 " + random.choice(DUEL_FINISHERS).format(w=f"**{winner.display_name}**")
         color = GREEN
+    store.touch()
     e = card(a, "Mana duel", color=color, footer="Duel", thumb=False)
     e.description = f"## ⚔️ {a.display_name}  vs  {b.display_name}\n📍 *{arena}*\n{random.choice(DUEL_OPENERS)}\n\n{verdict}"
     e.add_field(name=f"{a.display_name} • {power_tier(ua['level'])[0][2]} {power_tier(ua['level'])[0][1]}", value=f"💥 **{sa}**")
     e.add_field(name=f"{b.display_name} • {power_tier(ub['level'])[0][2]} {power_tier(ub['level'])[0][1]}", value=f"💥 **{sb}**")
+    if wager:
+        e.add_field(name="💰 Wager", value=(f"{gold(wager)} returned to both" if winner is None
+                                            else f"{gold(wager)} won by **{winner.display_name}**"), inline=False)
     return e
 
 
 class DuelRequestView(discord.ui.View):
-    def __init__(self, challenger: discord.Member, target: discord.Member):
+    def __init__(self, challenger: discord.Member, target: discord.Member, wager: int = 0):
         super().__init__(timeout=45)
-        self.challenger, self.target, self.message = challenger, target, None
+        self.challenger, self.target, self.wager, self.message = challenger, target, wager, None
 
     async def interaction_check(self, interaction: discord.Interaction) -> bool:
         if interaction.user.id not in (self.target.id, self.challenger.id):
@@ -1285,7 +1409,12 @@ class DuelRequestView(discord.ui.View):
             return await interaction.response.send_message(
                 f"Only {self.target.display_name} can accept this challenge.", ephemeral=True)
         self.stop()
-        await interaction.response.edit_message(content=None, embed=duel_result(self.challenger, self.target), view=None)
+        if self.wager and (store.user(self.challenger.id)["balance"] < self.wager
+                           or store.user(self.target.id)["balance"] < self.wager):
+            e = notice("⚠️ One of the fighters can no longer afford the wager. The duel is cancelled.", YELLOW)
+            return await interaction.response.edit_message(content=None, embed=e, view=None)
+        await interaction.response.edit_message(
+            content=None, embed=duel_result(self.challenger, self.target, self.wager), view=None)
 
     @discord.ui.button(label="Decline", emoji="🏳️", style=discord.ButtonStyle.secondary)
     async def decline(self, interaction: discord.Interaction, button: discord.ui.Button):
@@ -1313,10 +1442,20 @@ class DuelRequestView(discord.ui.View):
                 pass
 
 
-@multi("spar", ["duel"], "Challenge a member to a mana duel (just for fun)")
-async def spar(ctx, member: discord.Member):
+@multi("spar", ["duel"], "Challenge a member to a mana duel (optional gold wager)")
+async def spar(ctx, member: discord.Member, bet: str = "0"):
     if member.bot or member.id == ctx.author.id:
         return await fail(ctx, "❌ Pick another member to duel.")
+    mine, theirs = store.user(ctx.author.id), store.user(member.id)
+    wager = parse_amount(bet, mine["balance"])
+    if wager is None or wager < 0:
+        return await fail(ctx, "❌ Enter a valid wager (e.g. `500`, `1k`) or leave it empty.")
+    if wager > MAX_BET:
+        return await fail(ctx, f"❌ Max wager is {gold(MAX_BET)}.")
+    if wager > mine["balance"]:
+        return await fail(ctx, f"❌ You only have {gold(mine['balance'])}.")
+    if wager > theirs["balance"]:
+        return await fail(ctx, f"❌ {member.display_name} only has {gold(theirs['balance'])}.")
     left = SPAR_LAST.get(ctx.author.id, 0) + SPAR_COOLDOWN - time.time()
     if left > 0:
         return await cooldown_reply(ctx, f"⚔️ Catch your breath. Challenge again in **{math.ceil(left)}s**.")
@@ -1327,13 +1466,40 @@ async def spar(ctx, member: discord.Member):
     e.description = (
         f"## ⚔️ A challenge has been issued!\n"
         f"**{ctx.author.display_name}** challenges **{member.display_name}** to a mana duel in *{arena}*.\n"
-        f"{member.mention}, do you accept? You have 45 seconds."
+        + (f"💰 Wager: {gold(wager)} each\n" if wager else "")
+        + f"{member.mention}, do you accept? You have 45 seconds."
     )
-    view = DuelRequestView(ctx.author, member)
+    view = DuelRequestView(ctx.author, member, wager)
     view.message = await ctx.send(content=member.mention, embed=e, view=view)
 
 
-@multi("hunt", [], "Hunt mana beasts for coins and XP")
+@multi("duelstats", ["dstats"], "Show a member's duel record")
+async def duelstats(ctx, member: Optional[discord.Member] = None):
+    member = member or ctx.author
+    u = store.user(member.id)
+    w, l, d = u["duel_wins"], u["duel_losses"], u["duel_draws"]
+    total = w + l + d
+    e = card(member, f"{member.display_name}'s duel record", color=ARTHUR_COLOR, footer="Duel stats")
+    e.description = f"## ⚔️ {w}W • {l}L • {d}D"
+    e.add_field(name="🥊 Duels", value=f"**{total}**")
+    e.add_field(name="📈 Win rate", value=f"**{(w / total * 100) if total else 0:.0f}%**")
+    await ctx.send(embed=e)
+
+
+@multi("duelboard", ["dlb"], "Top duelists by wins")
+async def duelboard(ctx):
+    top = sorted(store.data["users"].items(), key=lambda kv: kv[1].get("duel_wins", 0), reverse=True)
+    top = [(uid, d) for uid, d in top if d.get("duel_wins", 0) > 0][:10]
+    medals = ["🥇", "🥈", "🥉"]
+    lines = []
+    for i, (uid, d) in enumerate(top):
+        prefix = medals[i] if i < 3 else f"`{i + 1}.`"
+        lines.append(f"{prefix} <@{uid}> — **{d.get('duel_wins', 0)}**W • {d.get('duel_losses', 0)}L • {d.get('duel_draws', 0)}D")
+    e = card(ctx.author, "Top duelists", "\n".join(lines) or "No duels have been won yet.", color=GOLD, footer="Duel board", thumb=False)
+    await ctx.send(embed=e)
+
+
+@multi("hunt", [], "Hunt mana beasts: the higher the class, the bigger the reward")
 async def hunt(ctx):
     u = store.user(ctx.author.id)
     now = time.time()
@@ -1342,25 +1508,58 @@ async def hunt(ctx):
         m, sec = divmod(math.ceil(left), 60)
         return await cooldown_reply(ctx, f"🏹 The beasts are hiding. Hunt again in **{m}m {sec}s**.")
     u["last_hunt"] = now
-    roll = random.random()
+    lure = u["buffs"].pop("lure", False)    # Beast Lure: stronger beasts are attracted
+    charm = u["buffs"].pop("charm", False)  # Lucky Charm: +15% win chance
+    weights = [BEAST_CLASSES[c][1] * (2.5 if lure and c in ("A", "AA", "S") else 1) for c in BEAST_ORDER]
+    cls = random.choices(BEAST_ORDER, weights=weights)[0]
+    icon, _, coin_range, xp_range, names = BEAST_CLASSES[cls]
+    beast = random.choice(names)
     place = random.choice(HUNT_PLACES)
-    if roll < 0.55:
-        coins, xp, text, color = random.randint(250, 700), random.randint(25, 60), random.choice(HUNT_WIN), GREEN
-    elif roll < 0.85:
-        coins, xp, text, color = random.randint(80, 200), random.randint(10, 25), random.choice(HUNT_SMALL), YELLOW
+    old_rank = guild_rank(u["guild_points"])[0]
+    rank_bonus = 0.02 * old_rank  # a higher guild rank helps against strong beasts
+    chance = min(0.95, hunt_win_chance(cls, u["level"]) + rank_bonus + (0.15 if charm else 0))
+    won = random.random() < chance
+    u["hunts_total"] += 1
+    points = 0
+    if won:
+        coins = int(random.randint(*coin_range) * HUNT_COIN_SCALE)
+        xp = random.randint(*xp_range)
+        points = GUILD_POINTS[cls]
+        u["guild_points"] += points
+        u["hunts_won"] += 1
+        inv = u["inventory"]
+        inv[f"core_{cls}"] = inv.get(f"core_{cls}", 0) + 1
+        color = GREEN if cls not in ("AA", "S") else GOLD
+        text = f"You defeated a **{cls}-class {beast}** and claimed its beast core!"
     else:
-        coins, xp, text, color = 0, 5, random.choice(HUNT_NONE), RED
+        coins, xp = 0, max(2, xp_range[0] // 3)
+        color = RED
+        text = f"A **{cls}-class {beast}** was too strong. You escaped with your life, but empty-handed."
     u["balance"] += coins
     old_level, bonus = grant_xp(u, xp)
     store.touch()
     e = card(ctx.author, f"Hunt in {place}", color=color, footer="Hunt")
     e.description = f"## 🏹 {text}"
-    e.add_field(name="🪙 Earned", value=f"{COIN} **+{fmt(coins)}**")
+    e.add_field(name="📊 Beast class", value=f"{icon} **{cls}**")
+    bonus_note = f" (rank +{rank_bonus:.0%})" if rank_bonus else ""
+    e.add_field(name="⚔️ Win chance", value=f"**{chance:.0%}**{bonus_note}")
+    e.add_field(name="🔮 Beast core", value=f"{cls}-class (sell it with `asc sell`)" if won else "None")
+    e.add_field(name="🪙 Earned", value=f"{gold(coins, '+')}")
     e.add_field(name="✨ XP", value=f"**+{xp}**")
+    e.add_field(name="🪪 Guild points", value=f"**+{points}**")
+    used = [n for n, flag in (("🍖 Beast Lure", lure), ("🍀 Lucky Charm", charm)) if flag]
+    if used:
+        e.add_field(name="🎒 Items used", value=", ".join(used), inline=False)
     e.add_field(name="⏭️ Next hunt", value=f"<t:{int(now + HUNT_COOLDOWN)}:R>")
+    img = await resolve_image(BEAST_IMAGES.get(cls))
+    if img:
+        e.set_thumbnail(url=img)
     await ctx.send(embed=e)
     if u["level"] > old_level:
         await ctx.send(embed=level_up_embed(ctx.author, old_level, u, bonus))
+    new_rank = guild_rank(u["guild_points"])[0]
+    if new_rank > old_rank:
+        await ctx.send(embed=rank_up_embed(ctx.author, new_rank))
 
 
 @multi("advice", ["wisdom"], "Get a piece of advice Arthur would give")
@@ -1371,48 +1570,167 @@ async def advice(ctx):
     await ctx.send(embed=e)
 
 
-@multi("spell", ["cast"], "Cast a random spell")
+@multi("spell", ["cast"], "Cast one of Arthur's abilities")
 async def spell(ctx):
-    name, icon = random.choice(SPELLS)
-    dmg = random.randint(50, 300)
+    name, icon, desc, power_range, _, tag = random.choices(SPELLS, weights=[sp[4] for sp in SPELLS])[0]
+    power = random.randint(*power_range)
     crit = random.random() < 0.15
     if crit:
-        dmg *= 2
-    e = card(ctx.author, f"{ctx.author.display_name} casts a spell", color=0xE17055 if crit else ARTHUR_COLOR, footer="Spell")
-    e.description = f"## {icon} {name}" + ("\n💥 **Critical hit!**" if crit else "")
-    e.add_field(name="Damage", value=f"**{fmt(dmg)}**")
+        power *= 2
+    e = card(ctx.author, f"{ctx.author.display_name} uses an ability", color=0xE17055 if crit else ARTHUR_COLOR, footer="Arthur's abilities")
+    e.description = f"## {icon} {name}\n{desc}" + (f"\n**{tag}**" if tag else "") + ("\n💥 **Critical hit!**" if crit else "")
+    e.add_field(name="⚡ Power", value=f"**{fmt(power)}**")
     await ctx.send(embed=e)
 
 
-@multi("character", ["who"], "Find out which character you are")
-async def character(ctx, member: Optional[discord.Member] = None):
-    member = member or ctx.author
+# ── Arthur's godrunes, all gained with his aether core ──
+RUNES = [  # (name, icon, aether type, how he got it / what it does)
+    ("God Step", "🌀", "Spatium", "An evolution of Burst Step, unlocked after his fight against the First Djinn Remnant. He moves almost instantly along aetheric paths, even through solid surfaces."),
+    ("Spatium Godrune", "🌌", "Spatium", "Lets him feel, sense and manipulate the space around him."),
+    ("Aroa's Requiem", "⏪", "Aevum", "Found in the first keystone from the Djinn, studied in the Mirror Room. It turns back time on inorganic objects and repairs them."),
+    ("Realmheart", "👁️", "Vivum", "Taken from the second keystone during the fight against the Wraiths. It lets him see mana and aether and bend mana with aether, with purple runes glowing under his eyes and on his arms."),
+    ("Destruction", "🔥", "Vivum", "Unlocked while escaping one of the four ancient ruins. It turns his will into fire and destruction, and is volatile, so Regis holds part of it."),
+]
+
+
+# ════════════════ RUNE IMAGES (you fill these in, same method as CHARACTER_IMAGES) ════════════════
+# Paste a "Copy Message Link" link (or a direct image link) between the quotes. Order of the 5 runes:
+RUNES_IMAGE = "https://discord.com/channels/1571544485182181500/1581318580484444311/1582289775614894133"  # ← the ONE picture for all runes (shown on the overview card). Paste its "Copy Message Link" link here.
+
+# Optional: separate pictures for each rune page (leave all empty if you only use the single picture above)
+RUNE_IMAGES = {
+    "God Step": "",          # 1
+    "Spatium Godrune": "",   # 2
+    "Aroa's Requiem": "",    # 3
+    "Realmheart": "",        # 4
+    "Destruction": "",       # 5
+}
+
+
+def runes_overview_embed(image_url: Optional[str] = None) -> discord.Embed:
+    e = discord.Embed(color=ARTHUR_COLOR, timestamp=discord.utils.utcnow())
+    e.set_author(name="Arthur Leywin • Godrunes", icon_url=bot.user.display_avatar.url)
+    e.description = "## 🔶 Godrunes\nRunes Arthur gained after forging his **aether core**. Pick one below to see it up close."
+    for name, icon, kind, text in RUNES:
+        e.add_field(name=f"{icon} {name} • {kind}", value=text, inline=False)
+    e.add_field(name="⚔️ Combined techniques",
+                value="**Aetheric God Step Sword**: a blade that appears beside the opponent through God Step.\n"
+                      "**Sword of Destruction**: Regis enters the aether sword and the Destruction rune wraps it in dark violet flames.",
+                inline=False)
+    e.set_footer(text=f"{FOOTER} • Fan summary")
+    if image_url:
+        e.set_image(url=image_url)
+    return e
+
+
+async def runes_overview_async() -> discord.Embed:
+    return runes_overview_embed(await resolve_image(RUNES_IMAGE))
+
+
+async def rune_embed(i: int) -> discord.Embed:
+    name, icon, kind, text = RUNES[i]
+    e = discord.Embed(title=f"{icon} {name}", description=text, color=ARTHUR_COLOR)
+    e.add_field(name="🔶 Aether type", value=kind)
+    e.set_author(name="Arthur Leywin • Godrunes", icon_url=bot.user.display_avatar.url)
+    e.set_footer(text=f"Rune {i + 1}/{len(RUNES)} • Fan summary")
+    img = await resolve_image(RUNE_IMAGES.get(name))
+    if img:
+        e.set_image(url=img)
+    return e
+
+
+class RunesView(discord.ui.View):
+    def __init__(self, author_id: int):
+        super().__init__(timeout=180)
+        self.author_id, self.message = author_id, None
+        select = discord.ui.Select(
+            placeholder="🔶 Choose a rune",
+            options=[discord.SelectOption(label="Overview", value="all", emoji="📜")] +
+                    [discord.SelectOption(label=r[0], value=str(k), emoji=r[1]) for k, r in enumerate(RUNES)],
+        )
+        select.callback = self.on_select
+        self.add_item(select)
+
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        if interaction.user.id != self.author_id:
+            await interaction.response.send_message("Run `/runes` yourself to use this menu.", ephemeral=True)
+            return False
+        return True
+
+    async def on_select(self, interaction: discord.Interaction):
+        v = interaction.data["values"][0]
+        e = await runes_overview_async() if v == "all" else await rune_embed(int(v))
+        await interaction.response.edit_message(embed=e, view=self)
+
+    async def on_timeout(self):
+        if self.message:
+            try:
+                await self.message.edit(view=None)
+            except discord.HTTPException:
+                pass
+
+
+@multi("runes", ["godrunes"], "All the godrunes Arthur gained with his aether core")
+async def runes(ctx):
+    view = RunesView(ctx.author.id)
+    view.message = await ctx.send(embed=await runes_overview_async(), view=view)
+
+
+async def daily_character(member):
+    """The character of the day for a member (same result all day). Returns (character tuple, normal chance)."""
     is_owner = member.id == OWNER_ID or await bot.is_owner(member)
     weights = character_weights(owner_odds=is_owner)
     # everybody gets one fixed result per day (the day changes at midnight, Turkey time)
     today = datetime.datetime.now(datetime.timezone(datetime.timedelta(hours=3))).date()
     rng = random.Random(f"{member.id}:{today}")
     pick_i = rng.choices(range(len(CHARACTERS)), weights=weights)[0]
-    name, icon, faction, trait = CHARACTERS[pick_i]
     normal = character_weights(owner_odds=False)  # the card always shows the normal odds, so the owner's reversed odds stay hidden
-    chance = normal[pick_i] / sum(normal)
+    return CHARACTERS[pick_i], normal[pick_i] / sum(normal)
+
+
+@multi("character", ["who"], "Find out which character you are")
+async def character(ctx, member: Optional[discord.Member] = None):
+    member = member or ctx.author
+    (name, icon, faction, trait), chance = await daily_character(member)
     e = card(member, f"{member.display_name} is...", color=ARTHUR_COLOR, footer="Character")
     e.description = f"## {icon} {name}\n**{faction}** • {trait}"
     e.add_field(name="🎲 Chance", value=f"{chance:.1%} • {rarity_label(chance)}")
     e.set_footer(text=f"{FOOTER} • Character • Changes every day")
     img = await resolve_image(CHARACTER_IMAGES.get(name))
     if img:
-        e.set_thumbnail(url=img)  # character picture instead of the avatar
+        e.set_thumbnail(url=None)  # no small avatar, the big character picture goes at the bottom
+        e.set_image(url=img)
     await ctx.send(embed=e)
 
 
-@multi("reborn", [], "See your past life and your new rank")
+@multi("reborn", [], "See your past life and your new life (changes daily)")
 async def reborn(ctx, member: Optional[discord.Member] = None):
     member = member or ctx.author
-    past = random.Random(member.id * 7 + 1).choice(PAST_LIVES)
+    today = datetime.datetime.now(datetime.timezone(datetime.timedelta(hours=3))).date()
+    rng = random.Random(f"{member.id}:reborn:{today}")  # one result per person per day
     (_, tier, icon), _ = power_tier(store.user(member.id)["level"])
-    e = card(member, f"{member.display_name}'s second life", color=ARTHUR_COLOR, footer="Reborn")
-    e.description = f"## ✨ Reborn!\nIn your past life you were **{past}**.\nNow you are {icon} **{tier}**."
+    is_owner = member.id == OWNER_ID or await bot.is_owner(member)  # the owner is always reborn as King Grey
+    if is_owner or rng.random() < KING_GREY_CHANCE:
+        memories = rng.sample(GREY_MEMORIES, 2)
+        e = card(member, f"{member.display_name}'s second life", color=GOLD, footer="Reborn • Changes every day")
+        e.description = (
+            "## 👑 King Grey  ➜  🗡️ Arthur Leywin\n"
+            "You remember everything from your first life:\n"
+            f"• {memories[0]}\n• {memories[1]}\n\n"
+            "This time you wake up as **Arthur Leywin**, with a family, friends and a life worth protecting."
+        )
+        e.add_field(name="🌍 Past world", value="Etharia, a futuristic Earth")
+        e.add_field(name="🏡 Reborn in", value="Ashber, Dicathen")
+        e.add_field(name="🏅 Rank", value=f"{icon} {tier}")
+        e.add_field(name="🎯 Destiny", value="🗡️ Become a Lance, then an asura and head of your own Leywin Clan", inline=False)
+    else:
+        past = rng.choice(PAST_LIVES)
+        place = rng.choice(BIRTHPLACES)
+        e = card(member, f"{member.display_name}'s second life", color=ARTHUR_COLOR, footer="Reborn • Changes every day")
+        e.description = f"## ✨ Reborn!\nIn your past life you were **{past}**."
+        e.add_field(name="🌍 Born in", value=place)
+        e.add_field(name="🏅 Rank", value=f"{icon} {tier}")
+        e.add_field(name="🎯 Destiny", value=rng.choice(DESTINIES), inline=False)
     await ctx.send(embed=e)
 
 
@@ -1421,9 +1739,10 @@ ERAS = [
     {
         "name": "Before the isekai", "icon": "👑", "color": 0x95A5A6,
         "image": "https://discord.com/channels/1571544485182181500/1581318580484444311/1581320299738177537",  # ← ERA 1/7: Before the isekai  (paste its image link between the quotes)
-        "text": "Before everything, he lived as **King Grey**, a ruler who won through skill and discipline. "
-                "He had power and respect, but never the simple warmth of a real family.",
-        "people": "Few close ones, mostly rivals and allies", "mood": "Strong, but lonely",
+        "text": "Born an orphan in **Etharia**, a futuristic Earth, **Grey** grew up in an orphanage beside his friends "
+                "**Nico** and **Cecilia**. Years of relentless training made him a master swordsman and finally a **king**, "
+                "but he died at 38 with power and respect, and no family to share them with.",
+        "people": "Nico, Cecilia, Lady Vera", "mood": "Strong, but lonely",
     },
     {
         "name": "Reborn", "icon": "🌱", "color": 0x2ECC71,
@@ -1549,418 +1868,284 @@ async def timeline(ctx):
     view.message = await ctx.send(embed=await era_embed_async(0), view=view)
 
 
-# ───────────────────────── OWNER COMMANDS ─────────────────────────
-@multi("addmoney", ["addcoins"], "(Owner) Add coins to a user")
-@is_owner_check()
-async def addmoney(ctx, member: discord.Member, amount: int):
-    if amount <= 0:
-        return await fail(ctx, "❌ Amount must be positive.")
-    u = store.user(member.id)
-    u["balance"] += amount
-    store.touch()
-    e = card(member, "Coins added", color=GREEN, footer="Owner")
-    e.description = f"## 👑 {COIN} +{fmt(amount)}\n{member.mention}\n💰 New balance: {COIN} **{fmt(u['balance'])}**"
-    await ctx.send(embed=e)
+# ───────────────────────── ADVENTURERS' GUILD, SHOP, BOSS, PROFILE ─────────────────────────
+HUNT_COIN_SCALE = 0.7  # hunts also drop a beast core now, so the direct gold reward is a bit smaller
+GUILD_POINTS = {"E": 1, "D": 2, "C": 3, "B": 5, "A": 8, "AA": 12, "S": 20}
+CORE_PRICES = {"E": 25, "D": 50, "C": 100, "B": 200, "A": 400, "AA": 800, "S": 1600}
+
+# Adventurers' Guild ranks: (class, points needed, card theme, icon). They match the seven guild card pictures.
+GUILD_RANKS = [
+    ("E", 0, "copper", "🟤"), ("D", 10, "copper", "🟤"), ("C", 30, "blue", "🔵"), ("B", 70, "blue", "🔵"),
+    ("A", 150, "purple", "🟣"), ("S", 300, "purple", "🟣"), ("SS", 600, "purple", "🟣"),
+]
 
 
-@multi("removemoney", ["removecoins"], "(Owner) Remove coins from a user")
-@is_owner_check()
-async def removemoney(ctx, member: discord.Member, amount: int):
-    if amount <= 0:
-        return await fail(ctx, "❌ Amount must be positive.")
-    u = store.user(member.id)
-    u["balance"] = max(0, u["balance"] - amount)
-    store.touch()
-    e = card(member, "Coins removed", color=RED, footer="Owner")
-    e.description = f"## 👑 {COIN} -{fmt(amount)}\n{member.mention}\n💰 New balance: {COIN} **{fmt(u['balance'])}**"
-    await ctx.send(embed=e)
+def guild_rank(points: int):
+    idx = max(i for i, r in enumerate(GUILD_RANKS) if points >= r[1])
+    nxt = GUILD_RANKS[idx + 1] if idx + 1 < len(GUILD_RANKS) else None
+    return idx, GUILD_RANKS[idx], nxt
 
 
-@multi("setmoney", [], "(Owner) Set a user's balance")
-@is_owner_check()
-async def setmoney(ctx, member: discord.Member, amount: int):
-    if amount < 0:
-        return await fail(ctx, "❌ Amount can't be negative.")
-    store.user(member.id)["balance"] = amount
-    store.touch()
-    e = card(member, "Balance set", color=BRAND_COLOR, footer="Owner")
-    e.description = f"## 👑 {COIN} {fmt(amount)}\n{member.mention}"
-    await ctx.send(embed=e)
-
-
-# ───────────────────────── MODERATION ─────────────────────────
-def can_act(ctx, target: discord.Member) -> Optional[str]:
-    if target.id == ctx.author.id:
-        return "❌ You can't do that to yourself."
-    if target.id == ctx.guild.owner_id:
-        return "❌ You can't do that to the server owner."
-    if ctx.author.id != ctx.guild.owner_id and target.top_role >= ctx.author.top_role:
-        return "❌ That user's role is equal to or higher than yours."
-    if target.top_role >= ctx.guild.me.top_role:
-        return "❌ That user's role is equal to or higher than mine."
-    return None
-
-
-def mod_card(member, title, desc, color):
-    e = card(member, title, desc, color, footer="Moderation")
+def rank_up_embed(member, idx: int) -> discord.Embed:
+    cls, _, colour, icon = GUILD_RANKS[idx]
+    e = card(member, "Guild rank up!", color=GOLD, footer="Adventurers' Guild")
+    e.description = f"## {icon} {cls}-class Adventurer\n{member.mention}, the guild upgrades your card to **{colour}**!"
+    e.add_field(name="⚔️ Hunt bonus", value=f"**+{2 * idx}%** win chance")
     return e
 
 
-@multi("kick", [], "Kick a member")
-@commands.guild_only()
-@commands.has_permissions(kick_members=True)
-@commands.bot_has_permissions(kick_members=True)
-async def kick(ctx, member: discord.Member, *, reason: str = "No reason provided"):
-    err = can_act(ctx, member)
-    if err:
-        return await fail(ctx, err)
-    await member.kick(reason=f"{ctx.author}: {reason}")
-    await ctx.send(embed=mod_card(member, "Member kicked", f"👢 **{member}** was kicked.\n**Reason:** {reason}", YELLOW))
-
-
-@multi("ban", [], "Ban a member")
-@commands.guild_only()
-@commands.has_permissions(ban_members=True)
-@commands.bot_has_permissions(ban_members=True)
-async def ban(ctx, member: discord.Member, *, reason: str = "No reason provided"):
-    err = can_act(ctx, member)
-    if err:
-        return await fail(ctx, err)
-    await member.ban(reason=f"{ctx.author}: {reason}", delete_message_days=0)
-    await ctx.send(embed=mod_card(member, "Member banned", f"🔨 **{member}** was banned.\n**Reason:** {reason}", RED))
-
-
-@multi("unban", [], "Unban a user by ID")
-@commands.guild_only()
-@commands.has_permissions(ban_members=True)
-@commands.bot_has_permissions(ban_members=True)
-async def unban(ctx, user: discord.User):
-    try:
-        await ctx.guild.unban(user)
-    except discord.NotFound:
-        return await fail(ctx, "❌ That user is not banned.")
-    await ctx.send(embed=notice(f"✅ **{user}** was unbanned.", GREEN))
-
-
-@multi("mute", [], "Mute (timeout) a member for some minutes")
-@commands.guild_only()
-@commands.has_permissions(moderate_members=True)
-@commands.bot_has_permissions(moderate_members=True)
-async def mute_cmd(ctx, member: discord.Member, minutes: int, *, reason: str = "No reason provided"):
-    err = can_act(ctx, member)
-    if err:
-        return await fail(ctx, err)
-    if not 1 <= minutes <= 40320:
-        return await fail(ctx, "❌ Minutes must be between 1 and 40320 (28 days).")
-    await member.timeout(datetime.timedelta(minutes=minutes), reason=f"{ctx.author}: {reason}")
-    await ctx.send(embed=mod_card(member, "Member muted", f"🔇 {member.mention} for **{minutes}** minute(s).\n**Reason:** {reason}", YELLOW))
-
-
-@multi("unmute", [], "Unmute a member")
-@commands.guild_only()
-@commands.has_permissions(moderate_members=True)
-@commands.bot_has_permissions(moderate_members=True)
-async def unmute_cmd(ctx, member: discord.Member):
-    await member.timeout(None)
-    await ctx.send(embed=mod_card(member, "Member unmuted", f"🔊 {member.mention} can talk again.", GREEN))
-
-
-@multi("purge", ["clear"], "Delete recent messages (1-100)")
-@commands.guild_only()
-@commands.has_permissions(manage_messages=True)
-@commands.bot_has_permissions(manage_messages=True)
-async def purge(ctx, amount: int):
-    if not 1 <= amount <= 100:
-        return await fail(ctx, "❌ Amount must be between 1 and 100.")
-    await ctx.defer(ephemeral=True)
-    limit = amount if ctx.interaction else amount + 1
-    deleted = await ctx.channel.purge(limit=limit)
-    count = len(deleted) - (0 if ctx.interaction else 1)
-    await ctx.send(f"🧹 Deleted **{max(count, 0)}** message(s).", ephemeral=True, delete_after=5)
-
-
-@multi("warn", [], "Warn a member")
-@commands.guild_only()
-@commands.has_permissions(moderate_members=True)
-async def warn(ctx, member: discord.Member, *, reason: str = "No reason provided"):
-    err = can_act(ctx, member)
-    if err:
-        return await fail(ctx, err)
-    warns = store.data["warns"].setdefault(str(ctx.guild.id), {}).setdefault(str(member.id), [])
-    warns.append({"reason": reason, "mod": ctx.author.id, "time": int(time.time())})
-    store.touch()
-    await ctx.send(embed=mod_card(member, "Member warned", f"⚠️ {member.mention} now has **{len(warns)}** warning(s).\n**Reason:** {reason}", YELLOW))
-
-
-@multi("warnings", ["warns"], "Show a member's warnings")
-@commands.guild_only()
-@commands.has_permissions(moderate_members=True)
-async def warnings(ctx, member: discord.Member):
-    warns = store.data["warns"].get(str(ctx.guild.id), {}).get(str(member.id), [])
-    if not warns:
-        return await ctx.send(embed=notice(f"✅ {member.mention} has no warnings.", GREEN))
-    lines = [f"`{i + 1}.` {w['reason']} — <@{w['mod']}> • <t:{w['time']}:R>" for i, w in enumerate(warns[-10:])]
-    await ctx.send(embed=mod_card(member, f"Warnings for {member.display_name}", "\n".join(lines), YELLOW))
-
-
-@multi("clearwarns", [], "Clear all warnings of a member")
-@commands.guild_only()
-@commands.has_permissions(moderate_members=True)
-async def clearwarns(ctx, member: discord.Member):
-    store.data["warns"].get(str(ctx.guild.id), {}).pop(str(member.id), None)
-    store.touch()
-    await ctx.send(embed=mod_card(member, "Warnings cleared", f"🧼 All warnings of {member.mention} were removed.", GREEN))
-
-
-@multi("slowmode", [], "Set channel slowmode in seconds (0 = off)")
-@commands.guild_only()
-@commands.has_permissions(manage_channels=True)
-@commands.bot_has_permissions(manage_channels=True)
-async def slowmode(ctx, seconds: int):
-    if not 0 <= seconds <= 21600:
-        return await fail(ctx, "❌ Seconds must be between 0 and 21600.")
-    await ctx.channel.edit(slowmode_delay=seconds)
-    await ctx.send(embed=notice(f"🐢 Slowmode set to **{seconds}s**." if seconds else "🐇 Slowmode disabled.", GREEN))
-
-
-@multi("lock", [], "Lock this channel for @everyone")
-@commands.guild_only()
-@commands.has_permissions(manage_channels=True)
-@commands.bot_has_permissions(manage_channels=True)
-async def lock(ctx):
-    await ctx.channel.set_permissions(ctx.guild.default_role, send_messages=False)
-    await ctx.send(embed=notice("🔒 Channel locked.", YELLOW))
-
-
-@multi("unlock", [], "Unlock this channel for @everyone")
-@commands.guild_only()
-@commands.has_permissions(manage_channels=True)
-@commands.bot_has_permissions(manage_channels=True)
-async def unlock(ctx):
-    await ctx.channel.set_permissions(ctx.guild.default_role, send_messages=None)
-    await ctx.send(embed=notice("🔓 Channel unlocked.", GREEN))
-
-
-# ───────────────────────── HELP PANEL (EN / TR) ─────────────────────────
-HELP = {
-    "economy": {
-        "emoji": "💰", "en": "Economy", "tr": "Ekonomi",
-        "cmds": [
-            ("money [user]", "Check your wallet", "Cüzdanını gösterir", ["bal", "balance", "cash"]),
-            ("daily", "Claim your daily coins (700-2,500, once per 24h)", "Günlük coinini al (700-2.500, 24 saatte bir)", []),
-            ("give <user> <amount>", "Send coins to another user", "Başka bir kullanıcıya coin gönder", ["pay", "send"]),
-            ("level [user]", "Show level and XP progress", "Seviye ve XP durumunu gösterir", ["rank", "lvl"]),
-            ("leaderboard", "Top 10 richest users", "En zengin 10 kullanıcı", ["lb", "top"]),
-        ],
-    },
-    "games": {
-        "emoji": "🎮", "en": "Games", "tr": "Oyunlar",
-        "cmds": [
-            ("cf <bet> [h/t]", "Flip a coin, double your bet", "Yazı tura at, bahsini ikiye katla", ["coinflip"]),
-            ("slot <bet>", "Spin the slot machine", "Slot makinesini çevir", ["slots", "s"]),
-            ("bj <bet>", "Blackjack: react 👊 to hit, 🛑 to stand", "Blackjack: 👊 kart çek, 🛑 dur", ["blackjack"]),
-        ],
-    },
-    "arthur": {
-        "emoji": "🗡️", "en": "Arthur Leywin", "tr": "Arthur Leywin",
-        "cmds": [
-            ("arthur", "Info card about Arthur Leywin", "Arthur Leywin hakkında bilgi kartı", ["leywin"]),
-            ("train", "Train like Arthur: coins + XP (every 30 min)", "Arthur gibi antrenman yap: coin + XP (30 dakikada bir)", ["tr"]),
-            ("sylvie [user]", "Spend a moment with Sylvie", "Sylvie ile biraz vakit geçir", []),
-            ("power [user]", "Show your mage rank (from your level)", "Büyücü rütbeni gösterir (seviyene göre)", ["pw"]),
-            ("timeline", "Arthur's life, era by era (use the menu or ◀ ▶)", "Arthur'un hayatı, dönem dönem (menü veya ◀ ▶)", ["eras", "life"]),
-            ("hunt", "Hunt mana beasts: coins + XP (every 45 min)", "Mana canavarı avla: coin + XP (45 dakikada bir)", []),
-            ("spar <user>", "Challenge a member to a mana duel (they must accept)", "Bir üyeye mana düellosu teklif et (kabul etmeli)", ["duel"]),
-            ("spell", "Cast a random spell", "Rastgele bir büyü yap", ["cast"]),
-            ("advice", "Advice Arthur would give", "Arthur'un vereceği bir tavsiye", ["wisdom"]),
-            ("character [user]", "Which character are you today? (changes daily; story-important ones are rarer)", "Bugün hangi karaktersin? (her gün değişir; hikayede önemli olanlar daha nadir)", ["who"]),
-            ("reborn [user]", "Your past life and new rank", "Geçmiş hayatın ve yeni rütben", []),
-        ],
-    },
-    "moderation": {
-        "emoji": "🛡️", "en": "Moderation", "tr": "Moderasyon",
-        "cmds": [
-            ("kick <user> [reason]", "Kick a member", "Üyeyi sunucudan atar", []),
-            ("ban <user> [reason]", "Ban a member", "Üyeyi yasaklar", []),
-            ("unban <user id>", "Unban a user", "Yasağı kaldırır", []),
-            ("mute <user> <minutes> [reason]", "Mute a member", "Üyeyi susturur", []),
-            ("unmute <user>", "Unmute a member", "Susturmayı kaldırır", []),
-            ("purge <1-100>", "Delete recent messages", "Son mesajları siler", ["clear"]),
-            ("warn <user> [reason]", "Warn a member", "Üyeyi uyarır", []),
-            ("warnings <user>", "Show a member's warnings", "Üyenin uyarılarını gösterir", ["warns"]),
-            ("clearwarns <user>", "Clear a member's warnings", "Üyenin uyarılarını temizler", []),
-            ("slowmode <seconds>", "Set channel slowmode", "Kanal yavaş modunu ayarlar", []),
-            ("lock", "Lock the channel", "Kanalı kilitler", []),
-            ("unlock", "Unlock the channel", "Kanalın kilidini açar", []),
-        ],
-    },
-    "utility": {
-        "emoji": "📚", "en": "Utility", "tr": "Genel",
-        "cmds": [
-            ("help", "Show this menu", "Bu menüyü gösterir", ["commands"]),
-        ],
-    },
-    "owner": {
-        "emoji": "👑", "en": "Owner", "tr": "Sahip",
-        "cmds": [
-            ("addmoney <user> <amount>", "Add any amount of coins", "İstediğin miktarda coin ekler", ["addcoins"]),
-            ("removemoney <user> <amount>", "Remove coins", "Coin siler", ["removecoins"]),
-            ("setmoney <user> <amount>", "Set a user's balance", "Kullanıcının bakiyesini ayarlar", []),
-        ],
-    },
+# ── shop ──
+SHOP_ITEMS = {
+    "potion": {"name": "Mana Potion", "icon": "🧪", "price": 400, "desc": "Instantly resets your hunt and training cooldowns."},
+    "lure": {"name": "Beast Lure", "icon": "🍖", "price": 600, "desc": "Your next hunt is far more likely to attract A, AA and S class beasts."},
+    "charm": {"name": "Lucky Charm", "icon": "🍀", "price": 500, "desc": "+15% win chance on your next hunt."},
+    "weights": {"name": "Training Weights", "icon": "🏋️", "price": 350, "desc": "Double gold and XP on your next training."},
 }
 
 
-class HelpView(discord.ui.View):
-    def __init__(self, author_id: int, is_owner: bool):
-        super().__init__(timeout=180)
-        self.author_id, self.is_owner = author_id, is_owner
-        self.lang, self.cat = "en", "overview"
-        self.message = None
-        self.refresh()
-
-    def cats(self):
-        return [k for k in HELP if k != "owner" or self.is_owner]
-
-    def refresh(self):
-        self.clear_items()
-        lang_select = discord.ui.Select(
-            placeholder="🌐 Language / Dil",
-            options=[
-                discord.SelectOption(label="English", value="en", emoji="🇬🇧", default=self.lang == "en"),
-                discord.SelectOption(label="Türkçe", value="tr", emoji="🇹🇷", default=self.lang == "tr"),
-            ],
-            row=0,
-        )
-        lang_select.callback = self.on_lang
-        cat_options = [
-            discord.SelectOption(
-                label="Overview" if self.lang == "en" else "Genel Bakış",
-                value="overview", emoji="📚", default=self.cat == "overview",
-            )
-        ]
-        for k in self.cats():
-            cat_options.append(
-                discord.SelectOption(label=HELP[k][self.lang], value=k, emoji=HELP[k]["emoji"], default=self.cat == k)
-            )
-        cat_select = discord.ui.Select(
-            placeholder="📂 Category" if self.lang == "en" else "📂 Kategori", options=cat_options, row=1
-        )
-        cat_select.callback = self.on_cat
-        self.add_item(lang_select)
-        self.add_item(cat_select)
-
-    def make_embed(self) -> discord.Embed:
-        en = self.lang == "en"
-        if self.cat == "overview":
-            e = embed(
-                "📚 Eternal Bot — Help" if en else "📚 Eternal Bot — Yardım",
-                (
-                    "Use commands with `asc <command>` or `/<command>`.\n"
-                    "Pick a category below to see its commands."
-                    if en else
-                    "Komutları `asc <komut>` veya `/<komut>` şeklinde kullan.\n"
-                    "Komutları görmek için aşağıdan bir kategori seç."
-                ),
-            )
-            for k in self.cats():
-                e.add_field(
-                    name=f"{HELP[k]['emoji']} {HELP[k][self.lang]}",
-                    value=f"{len(HELP[k]['cmds'])} " + ("commands" if en else "komut"),
-                )
-            e.add_field(
-                name="✨ " + ("How do I earn coins?" if en else "Nasıl coin kazanırım?"),
-                value=(
-                    f"Chat to gain XP. Every level-up pays more {COIN}. Claim `daily` and play games!"
-                    if en else
-                    f"Sohbet ederek XP kazan. Her seviye atlayışında daha fazla {COIN} alırsın. `daily` al ve oyun oyna!"
-                ),
-                inline=False,
-            )
-        else:
-            data = HELP[self.cat]
-            e = embed(f"{data['emoji']} {data[self.lang]}")
-            short_label = "Short" if en else "Kısa"
-            lines = []
-            for usage, desc_en, desc_tr, aliases in data["cmds"]:
-                line = f"**`asc {usage}`**\n└ {desc_en if en else desc_tr}"
-                if aliases:
-                    line += f"\n└ ⚡ {short_label}: " + " • ".join(f"`{a}`" for a in aliases)
-                lines.append(line)
-            e.description = "\n".join(lines)
-        e.set_footer(text="asc <command> • /<command>")
-        return e
-
-    async def interaction_check(self, interaction: discord.Interaction) -> bool:
-        if interaction.user.id != self.author_id:
-            await interaction.response.send_message("Run `/help` yourself to use this menu.", ephemeral=True)
-            return False
-        return True
-
-    async def on_lang(self, interaction: discord.Interaction):
-        self.lang = interaction.data["values"][0]
-        self.refresh()
-        await interaction.response.edit_message(embed=self.make_embed(), view=self)
-
-    async def on_cat(self, interaction: discord.Interaction):
-        self.cat = interaction.data["values"][0]
-        self.refresh()
-        await interaction.response.edit_message(embed=self.make_embed(), view=self)
-
-    async def on_timeout(self):
-        if self.message:
-            try:
-                await self.message.edit(view=None)
-            except discord.HTTPException:
-                pass
+def item_key(text: str) -> Optional[str]:
+    t = text.lower().strip()
+    if len(t) < 3:
+        return None
+    for k, v in SHOP_ITEMS.items():
+        if t == k or t in v["name"].lower():
+            return k
+    return None
 
 
-@multi("help", ["commands"], "Show the command list (English / Türkçe)")
-async def help_cmd(ctx):
-    owner = ctx.author.id == OWNER_ID or await bot.is_owner(ctx.author)
-    view = HelpView(ctx.author.id, owner)
-    view.message = await ctx.send(embed=view.make_embed(), view=view)
+def core_class(text: str) -> Optional[str]:
+    t = text.upper().replace("-CLASS", "").replace("CLASS", "").replace("CORE", "").strip()
+    return t if t in BEAST_CLASSES else None
 
 
-# ───────────────────────── ERRORS ─────────────────────────
-@bot.event
-async def on_command_error(ctx, error):
-    error = getattr(error, "original", error)
-    if isinstance(error, commands.CommandNotFound):
-        return
-    if isinstance(error, commands.MissingPermissions):
-        msg = "❌ You don't have permission to use this command."
-    elif isinstance(error, commands.BotMissingPermissions):
-        msg = "❌ I'm missing permissions: " + ", ".join(error.missing_permissions)
-    elif isinstance(error, commands.NotOwner):
-        msg = "❌ Only the bot owner can use this command."
-    elif isinstance(error, commands.MissingRequiredArgument):
-        msg = f"❌ Missing argument: `{error.param.name}`. Try `asc help`."
-    elif isinstance(error, (commands.BadArgument, commands.BadLiteralArgument)):
-        msg = "❌ Invalid argument. Try `asc help`."
-    elif isinstance(error, commands.NoPrivateMessage):
-        msg = "❌ This command only works in servers."
-    elif isinstance(error, commands.CheckFailure):
-        msg = f"❌ {error}" if str(error) else "❌ You can't use this command."
+@multi("shop", [], "See what the guild shop sells")
+async def shop(ctx):
+    e = discord.Embed(color=ARTHUR_COLOR, timestamp=discord.utils.utcnow())
+    e.set_author(name="Adventurers' Guild Shop", icon_url=bot.user.display_avatar.url)
+    e.description = "## 🛒 Guild Shop\nSpend your gold on items that help your hunts and training."
+    for k, v in SHOP_ITEMS.items():
+        e.add_field(name=f"{v['icon']} {v['name']} • {gold(v['price'])}", value=f"{v['desc']}\n`asc buy {k}`", inline=False)
+    e.set_footer(text=f"{FOOTER} • Sell beast cores with asc sell")
+    img = await resolve_image(SHOP_IMAGE)
+    if img:
+        e.set_image(url=img)
+    await ctx.send(embed=e)
+
+
+@multi("buy", [], "Buy an item from the guild shop")
+async def buy(ctx, item: str, amount: int = 1):
+    key = item_key(item)
+    if not key:
+        return await fail(ctx, "❌ That item isn't sold here. Try `asc shop`.")
+    if not 1 <= amount <= 20:
+        return await fail(ctx, "❌ You can buy between 1 and 20 at a time.")
+    v = SHOP_ITEMS[key]
+    u = store.user(ctx.author.id)
+    total = v["price"] * amount
+    if total > u["balance"]:
+        return await fail(ctx, f"❌ That costs {gold(total)}, but you only have {gold(u['balance'])}.")
+    u["balance"] -= total
+    u["inventory"][key] = u["inventory"].get(key, 0) + amount
+    store.touch()
+    e = card(ctx.author, "Purchase complete", color=GREEN, footer="Shop", thumb=False)
+    e.description = f"## {v['icon']} {v['name']} ×{amount}\nPaid {gold(total)}. Use it with `asc use {key}`."
+    e.add_field(name="💰 Balance", value=gold(u["balance"]))
+    await ctx.send(embed=e)
+
+
+@multi("inventory", ["inv", "bag"], "See your items and beast cores")
+async def inventory(ctx, member: Optional[discord.Member] = None):
+    member = member or ctx.author
+    u = store.user(member.id)
+    inv = u["inventory"]
+    items = [f"{v['icon']} **{v['name']}** ×{inv[k]}" for k, v in SHOP_ITEMS.items() if inv.get(k, 0) > 0]
+    cores, value = [], 0
+    for cls in BEAST_ORDER:
+        n = inv.get(f"core_{cls}", 0)
+        if n > 0:
+            value += n * CORE_PRICES[cls]
+            cores.append(f"{BEAST_CLASSES[cls][0]} **{cls}-class core** ×{n} • {gold(CORE_PRICES[cls])} each")
+    e = card(member, f"{member.display_name}'s inventory", color=ARTHUR_COLOR, footer="Inventory")
+    e.description = "## 🎒 Inventory"
+    e.add_field(name="🧪 Items", value="\n".join(items) or "None. Visit `asc shop`.", inline=False)
+    e.add_field(name="🔮 Beast cores", value="\n".join(cores) or "None. Win a `hunt` to get one.", inline=False)
+    if cores:
+        e.add_field(name="💎 Core value", value=gold(value))
+    active = [SHOP_ITEMS[k]["icon"] + " " + SHOP_ITEMS[k]["name"] for k in u["buffs"] if u["buffs"][k] and k in SHOP_ITEMS]
+    if active:
+        e.add_field(name="✨ Active", value=", ".join(active), inline=False)
+    await ctx.send(embed=e)
+
+
+@multi("sell", [], "Sell beast cores for gold (e.g. `sell S`, `sell all`)")
+async def sell(ctx, what: str = "all", amount: str = "all"):
+    u = store.user(ctx.author.id)
+    inv = u["inventory"]
+    if what.lower() == "all":
+        targets = [(cls, inv.get(f"core_{cls}", 0)) for cls in BEAST_ORDER if inv.get(f"core_{cls}", 0) > 0]
     else:
-        print("Unhandled error:", repr(error))
-        msg = "❌ Something went wrong."
-    try:
-        await ctx.send(embed=notice(msg, RED), ephemeral=True)
-    except discord.HTTPException:
-        pass
+        cls = core_class(what)
+        if not cls:
+            return await fail(ctx, "❌ Say which core to sell, like `asc sell S`, `asc sell B 2` or `asc sell all`.")
+        have = inv.get(f"core_{cls}", 0)
+        if have <= 0:
+            return await fail(ctx, f"❌ You have no {cls}-class cores.")
+        if amount.lower() == "all":
+            n = have
+        else:
+            try:
+                n = int(amount)
+            except ValueError:
+                return await fail(ctx, "❌ The amount must be a number or `all`.")
+            if not 1 <= n <= have:
+                return await fail(ctx, f"❌ You only have {have} {cls}-class core(s).")
+        targets = [(cls, n)]
+    if not targets:
+        return await fail(ctx, "❌ You have no beast cores to sell.")
+    total, lines = 0, []
+    for cls, n in targets:
+        inv[f"core_{cls}"] = inv.get(f"core_{cls}", 0) - n
+        if inv[f"core_{cls}"] <= 0:
+            inv.pop(f"core_{cls}", None)
+        earned = n * CORE_PRICES[cls]
+        total += earned
+        lines.append(f"{BEAST_CLASSES[cls][0]} {cls}-class core ×{n}: {gold(earned)}")
+    u["balance"] += total
+    store.touch()
+    e = card(ctx.author, "Cores sold", color=GREEN, footer="Shop", thumb=False)
+    e.description = f"## 💎 {gold(total, '+')}\n" + "\n".join(lines)
+    e.add_field(name="💰 Balance", value=gold(u["balance"]))
+    await ctx.send(embed=e)
 
 
-if __name__ == "__main__":
-    if not TOKEN:
-        raise SystemExit("Missing TOKEN environment variable.")
-    try:
-        bot.run(TOKEN)
-    except discord.HTTPException as e:
-        if e.status == 429:
-            # Render's shared IP is temporarily rate limited by Discord/Cloudflare. Restarting right away only makes
-            # the ban last longer, so wait 15 minutes first (the web server keeps running), then exit so Render retries.
-            print("Discord is rate limiting this IP (429). Waiting 15 minutes before the next login attempt...")
-            time.sleep(900)
-            raise SystemExit(1)
-        raise
+@multi("use", [], "Use an item from your inventory")
+async def use(ctx, *, item: str):
+    key = item_key(item)
+    if not key:
+        return await fail(ctx, "❌ I don't know that item. Check `asc inventory`.")
+    u = store.user(ctx.author.id)
+    v = SHOP_ITEMS[key]
+    if u["inventory"].get(key, 0) <= 0:
+        return await fail(ctx, f"❌ You don't have a {v['name']}. Buy one with `asc buy {key}`.")
+    if key == "potion":
+        u["last_hunt"] = 0
+        u["last_train"] = 0
+        text = "Your hunt and training cooldowns are reset. Go get stronger!"
+    else:
+        if u["buffs"].get(key):
+            return await fail(ctx, f"❌ Your {v['name']} is already active.")
+        u["buffs"][key] = True
+        text = {"lure": "Your next hunt will attract stronger beasts.",
+                "charm": "Your next hunt has +15% win chance.",
+                "weights": "Your next training gives double rewards."}[key]
+    u["inventory"][key] -= 1
+    if u["inventory"][key] <= 0:
+        u["inventory"].pop(key, None)
+    store.touch()
+    e = card(ctx.author, "Item used", color=ARTHUR_COLOR, footer="Inventory", thumb=False)
+    e.description = f"## {v['icon']} {v['name']}\n{text}"
+    await ctx.send(embed=e)
+
+
+# ── guild card ──
+@multi("guild", ["gr"], "Show your Adventurers' Guild card")
+async def guild(ctx, member: Optional[discord.Member] = None):
+    member = member or ctx.author
+    u = store.user(member.id)
+    idx, (cls, need, colour, icon), nxt = guild_rank(u["guild_points"])
+    e = card(member, f"{member.display_name}'s guild card", color=GOLD if idx >= 5 else ARTHUR_COLOR, footer="Adventurers' Guild")
+    e.description = f"## {icon} {cls}-class Adventurer\n*{colour.capitalize()} card*"
+    e.add_field(name="🪪 Guild points", value=f"**{u['guild_points']}**")
+    e.add_field(name="⚔️ Hunt bonus", value=f"**+{2 * idx}%** win chance")
+    e.add_field(name="🏹 Hunts won", value=f"**{u['hunts_won']}/{u['hunts_total']}**")
+    if nxt:
+        span = nxt[1] - need
+        e.add_field(name=f"📈 Next: {nxt[3]} {nxt[0]}-class", value=f"{progress_bar(u['guild_points'] - need, span)}  `{u['guild_points']}/{nxt[1]}`", inline=False)
+    else:
+        e.add_field(name="🏆 Status", value="Top rank reached!", inline=False)
+    ref = GUILD_IMAGES.get(cls)
+    file = None
+    if ref and ref.startswith("file:"):
+        base = os.path.dirname(os.path.abspath(__file__))
+        # look in the images/ folder first, then next to bot.py (so the pictures work from either place)
+        path = next((c for c in (os.path.join(base, ref[5:]), os.path.join(base, os.path.basename(ref[5:])))
+                     if os.path.exists(c)), None)
+        if path:
+            file = discord.File(path, filename=os.path.basename(path))
+            e.set_thumbnail(url=None)
+            e.set_image(url=f"attachment://{file.filename}")
+    else:
+        img = await resolve_image(ref)
+        if img:
+            e.set_thumbnail(url=None)
+            e.set_image(url=img)
+    await ctx.send(embed=e, file=file) if file else await ctx.send(embed=e)
+
+
+# ── server boss ──
+BOSS_CHANNEL_ID = int(os.getenv("BOSS_CHANNEL_ID", "0"))  # channel where bosses appear on their own (optional)
+BOSS_DURATION = 3600       # a boss stays for one hour
+BOSS_HP = 15000
+BOSS_POOL = 20000          # gold shared by everyone who hit the boss, by damage dealt
+BOSS_ATTACK_COOLDOWN = 300
+BOSS_NAMES = BEAST_CLASSES["S"][4]
+BOSS: Optional[dict] = None
+BOSS_LAST: dict = {}
+
+
+def boss_embed(title: str = "S-class boss") -> discord.Embed:
+    b = BOSS
+    e = discord.Embed(color=0xC0392B, timestamp=discord.utils.utcnow())
+    e.set_author(name=title, icon_url=bot.user.display_avatar.url)
+    e.description = f"## 🔴 {b['name']}\n{progress_bar(max(0, b['hp']), b['max'], 16)}  `{fmt(max(0, b['hp']))} / {fmt(b['max'])} HP`"
+    e.add_field(name="⏳ Leaves", value=f"<t:{int(b['ends'])}:R>")
+    e.add_field(name="💰 Prize pool", value=gold(BOSS_POOL))
+    top = sorted(b["dmg"].items(), key=lambda kv: kv[1], reverse=True)[:3]
+    if top:
+        e.add_field(name="🏆 Top damage", value="\n".join(f"<@{uid}> — **{fmt(d)}**" for uid, d in top), inline=False)
+    e.set_footer(text=f"{FOOTER} • Attack with asc attack")
+    return e
+
+
+async def boss_embed_full(title: str = "S-class boss") -> discord.Embed:
+    e = boss_embed(title)
+    img = await resolve_image(BOSS_IMAGES.get(BOSS["name"]))
+    if img:
+        e.set_image(url=img)
+    return e
+
+
+async def end_boss(victory: bool):
+    global BOSS
+    b, BOSS = BOSS, None
+    if not b:
+        return
+    channel = bot.get_channel(b["channel"])
+    if victory:
+        total = sum(b["dmg"].values()) or 1
+        lines = []
+        for uid, d in sorted(b["dmg"].items(), key=lambda kv: kv[1], reverse=True):
+            reward = max(100, int(BOSS_POOL * d / total))
+            u = store.user(uid)
+            u["balance"] += reward
+            u["guild_points"] += 15
+            lines.append(f"<@{uid}> — {fmt(d)} dmg → {gold(reward)}")
+        store.touch()
+        e = discord.Embed(color=GOLD, title=f"🏆 {b['name']} has been defeated!",
+                          description="\n".join(lines[:20]) + "\n\n🪪 Everyone who fought earned **+15** guild points.")
+    else:
+        e = discord.Embed(color=RED, title=f"💨 {b['name']} escaped!",
+                          description="Nobody dealt enough damage in time. The beast vanished into the Beast Glades.")
+    if channel:
+        try:
+            await channel.send(embed=e)
+        except discord.HTTPException:
+            pass
+
+
+async def spawn_boss(channel) -> bool:
+    global BOSS
+    if BOSS:
+        return False
+    BOSS = {"name": random.choice(BOSS_NAMES), "hp": BOSS_HP, "max": BOSS_HP,
+            "ends": time.time() + BOSS_DURATION, "dmg": {}, "channel
